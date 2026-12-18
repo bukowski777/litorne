@@ -1,0 +1,192 @@
+#!/usr/bin/python3 -I
+"""Run the local model, the sandboxed bridge and an isolated Codex client on macOS."""
+
+import argparse
+from contextlib import ExitStack
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+BINARY = (ROOT / "target/release/litorne").resolve()
+CODEX = Path("/opt/homebrew/bin/codex")
+API_KEY = "LITORNE_API_KEY"
+ENGINE_KEY = "ANE_FIELDFARE_API_KEY"
+MODEL = "gemma-4-26b-a4b-it"
+SB = "/usr/bin/sandbox-exec"
+BASE = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LANG": "fr_FR.UTF-8"}
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def spawn(stack, cmd, env):
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, cwd="/")
+    stack.callback(stop, proc)
+    return proc
+
+
+def ready(proc, port, key):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"Service on port {port} exited during startup.")
+        conn = HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + key})
+            res = conn.getresponse()
+            if res.status == 200 and MODEL in res.read(65536).decode():
+                return
+            raise RuntimeError(f"Model or authentication mismatch on port {port}.")
+        except (OSError, HTTPException):
+            if proc is None:
+                raise RuntimeError(f"No server on local port {port}. Start Litorne with --serve.") from None
+            time.sleep(0.15)
+        finally:
+            conn.close()
+    raise RuntimeError(f"Startup timed out on port {port}.")
+
+
+def start(stack, backend, key):
+    if not BINARY.is_file():
+        raise RuntimeError("Run cargo build --release --locked in " + str(ROOT))
+    for port in (18086, 18087):
+        with socket.socket() as test:
+            test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                test.bind(("127.0.0.1", port))
+            except OSError:
+                raise RuntimeError(f"Port {port} is already in use. Existing services were left running.") from None
+    private = secrets.token_hex(32)
+    engine = spawn(stack, [backend, "--serve"], {**BASE, "HOME": str(Path.home()), ENGINE_KEY: private})
+    ready(engine, 18086, private)
+    bridge = spawn(stack, [SB, "-f", ROOT / "bridge.sb", "-D", f"PROGRAM={BINARY}", BINARY],
+                   {**BASE, API_KEY: key, ENGINE_KEY: private})
+    ready(bridge, 18087, key)
+    return engine, bridge
+
+
+def session_catalog(home):
+    """Keep the hardware hint local to this session and strictly data-only."""
+    catalog = json.loads((ROOT / "gemma4.json").read_text(encoding="utf-8"))
+    try:
+        chip = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            env=BASE, stderr=subprocess.DEVNULL, text=True, timeout=1,
+        ).strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        chip = ""
+    if re.fullmatch(r"Apple M[0-9]{1,2}(?: Pro| Max| Ultra)?", chip):
+        model = catalog["models"][0]
+        model["base_instructions"] = model["base_instructions"].replace("Apple Silicon", chip)
+    path = home / "gemma4.json"
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    return path
+
+
+def cli(stack, key, prompt, as_json):
+    home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="local-codex-"))).resolve()
+    (home / "codex").mkdir(mode=0o700)
+    (home / "tmp").mkdir(mode=0o700)
+    env = {**BASE, API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
+           "CFFIXED_USER_HOME": str(home), "TMPDIR": str(home / "tmp") + "/",
+           "TERM": os.environ.get("TERM", "xterm-256color")}
+    # Codex applies its own macOS sandbox to commands. Seatbelt cannot nest.
+    codex = CODEX.resolve(strict=True)
+    cmd = [codex]
+    if prompt is not None:
+        cmd += ["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--color", "never"]
+        if as_json:
+            cmd += ["--json"]
+    cmd += ["-m", MODEL]
+    # Allow Codex's own filesystem helper to start from its resolved Homebrew path.
+    filesystem = ('{":minimal"="read",' + json.dumps(str(codex), ensure_ascii=False) +
+                  '="read",":workspace_roots"={"."="read","**/.env"="deny","**/.env.*"="deny",'
+                  '"**/.ssh"="deny","**/.aws"="deny","**/.codex"="deny"}}')
+    for feature in ["apps", "plugins", "hooks", "goals", "multi_agent", "view_image", "shell_snapshot"]:
+        cmd += ["--disable", feature]
+    for config in [
+        'default_permissions="gemma_readonly"',
+        "permissions.gemma_readonly.filesystem=" + filesystem,
+        "permissions.gemma_readonly.network.enabled=false",
+        "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
+        'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
+        'shell_environment_policy.inherit="core"',
+        'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
+        "model_catalog_json=" + json.dumps(str(session_catalog(home)), ensure_ascii=False),
+        'model_provider="litorne"',
+        'model_providers.litorne={name="Litorne",base_url="http://127.0.0.1:18087/v1",'
+        'env_key="LITORNE_API_KEY",wire_api="responses",request_max_retries=0,'
+        'stream_max_retries=0,supports_websockets=false}',
+    ]:
+        cmd += ["-c", config]
+    if prompt is not None:
+        cmd += ["--", prompt]
+    client = subprocess.Popen(cmd, env=env, stdin=None if prompt is None else subprocess.DEVNULL)
+    stack.callback(stop, client)
+    return client
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", type=Path, help="Trusted Fieldfare launcher accepting --serve")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--serve", action="store_true", help="Serve only, requires LITORNE_API_KEY")
+    mode.add_argument("--connect", action="store_true", help="Use an already running local --serve instance")
+    parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
+    parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
+    args = parser.parse_args()
+    if args.serve and (args.prompt is not None or args.json) or args.json and args.prompt is None:
+        parser.error("Choose --serve, [--json] PROMPT or interactive mode.")
+    if not args.connect and not args.backend:
+        parser.error("Specify --backend or --connect.")
+    key = os.environ.get(API_KEY, "") if args.serve or args.connect else secrets.token_hex(32)
+    if not (32 <= len(key) <= 128 and key.isascii() and key.isprintable() and " " not in key):
+        parser.error("Set LITORNE_API_KEY using openssl rand -hex 32.")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(0o077)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    with ExitStack() as stack:
+        if args.connect:
+            ready(None, 18087, key)
+        if not args.serve and not CODEX.is_file():
+            parser.error(f"Cannot find Codex at {CODEX}")
+        services = () if args.connect else start(stack, args.backend.resolve(strict=True), key)
+        print("Litorne · Gemma 4 · Fieldfare · http://127.0.0.1:18087/v1 · local", file=sys.stderr, flush=True)
+        client = None if args.serve else cli(stack, key, args.prompt, args.json)
+        while all(proc.poll() is None for proc in services):
+            if client is not None:
+                try:
+                    return client.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+            time.sleep(0.25)
+        raise RuntimeError("A local service stopped unexpectedly.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError) as error:
+        sys.exit(str(error))

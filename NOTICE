@@ -1,0 +1,7 @@
+Litorne
+Copyright 2026 Litorne contributors
+
+Litorne is an independent Responses API bridge for Fieldfare.
+The Fieldfare inference engine, Gemma model weights, DFlash checkpoint
+and Codex CLI are installed separately. Their project names identify
+compatible software. See UPSTREAM.md for provenance and credits.

@@ -1,0 +1,68 @@
+<p align="center">
+  <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, au plumage roux et au chevron en forme d’invite de terminal">
+</p>
+
+<h1 align="center">Litorne</h1>
+
+<p align="center"><strong>Une passerelle légère pour l’IA locale sur Mac.</strong><br>
+Utilisez Gemma 4 dans Codex CLI avec des réponses en continu et des outils en lecture seule.</p>
+
+<p align="center">
+  <a href="README.md" lang="en">English</a> ·
+  <a href="docs/setup.md">Installation du moteur</a> ·
+  <a href="docs/api.md">API</a> ·
+  <a href="SECURITY.md">Sécurité</a>
+</p>
+
+---
+
+[Fieldfare](https://github.com/zw5/ane-fieldfare) exécute Gemma sur Apple Silicon. Litorne traduit les requêtes Responses de Codex CLI au format Chat Completions de Fieldfare, puis renvoie le texte et les appels d’outils au fil de la génération. La passerelle Rust vérifie les appels. Codex garde la main sur les autorisations et l’exécution des commandes.
+
+Le profil de référence utilise Gemma 4 26B-A4B Instruct en 4 bits, Metal et DFlash. L’intégration est expérimentale. Le moteur, les poids et Codex CLI s’installent séparément.
+
+## Démarrage
+
+Utilisez une version stable de Rust compatible avec l’édition 2024. Les essais ont été réalisés avec Rust 1.93.0, Python 3.9 et Codex CLI 0.178.0. Le lanceur dépend de `/usr/bin/sandbox-exec` sur macOS. Cet utilitaire est déprécié.
+
+```sh
+git clone https://github.com/bukowski777/litorne.git
+cd litorne
+cargo build --release --locked
+cargo test --release --locked
+/usr/bin/python3 -I tests/profile.py
+/usr/bin/python3 -I tests/backend.py
+```
+
+Pour tester la passerelle sans modèle, exécutez `/usr/bin/python3 -I tests/protocol.py` lorsque les ports 18086 et 18087 sont libres. Ce test utilise un serveur de simulation local.
+
+Suivez le [guide d’installation de Fieldfare](docs/setup.md) pour relier votre exécutable et vos poids. Examinez le script de lancement avant de l’utiliser. Il s’exécute avec les droits de votre compte avant d’appliquer le profil de confinement au moteur. Vérifiez l’installation, puis ouvrez une première conversation.
+
+```sh
+./examples/fieldfare --check
+./launch.py --backend ./examples/fieldfare 'Quel modèle utilises-tu et où tournes-tu ?'
+```
+
+Pour démarrer une session interactive, placez-vous dans le projet à lire.
+
+```sh
+litorne="$PWD"
+cd /chemin/vers/le/projet
+"$litorne/launch.py" --backend "$litorne/examples/fieldfare"
+```
+
+Le lanceur crée un profil Codex temporaire et deux clés distinctes. Il relève le nom de la puce pour les instructions de session. À la fermeture de Codex, il arrête les deux services qu’il a lancés.
+
+> [!IMPORTANT]
+> Un fichier accessible en lecture peut contenir un secret. Choisissez un dossier de travail sans information confidentielle. Conservez les services sur `127.0.0.1` et consultez les [limites du confinement](SECURITY.md).
+
+## Capacités et mesures
+
+Litorne accepte le texte, les flux SSE, les réponses JSON et un appel d’outil par tour. L’historique complet est transmis à chaque requête. Le Web, les images, les appels parallèles et les conversations stockées ne sont pas pris en charge.
+
+Le [banc d’essai](docs/benchmark.md) chronomètre trois réponses de programmation avec lecture d’un fichier. Les résultats incluent le temps de démarrage du client et le passage par l’outil. Le débit dépend du moteur installé, du texte généré et des autres applications actives.
+
+## Origine et licence
+
+La [grive litorne](https://www.oiseaux.net/oiseaux/grive.litorne.html) s’appelle *fieldfare* en anglais. Le chevron dans son aile rappelle l’invite du terminal.
+
+Litorne est un projet indépendant sous [licence Apache 2.0](LICENSE). Consultez la [provenance des composants](UPSTREAM.md) et les [crédits](NOTICE).

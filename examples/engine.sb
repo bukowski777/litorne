@@ -1,0 +1,26 @@
+(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec (literal (param "PROGRAM")))
+(allow sysctl-read)
+(allow iokit-open)
+(define resources
+  (require-any
+    (subpath (string-append (param "BIN") "/ANEFieldfareHotpath_ANEFieldfareHotpath.bundle"))
+    (subpath (string-append (param "BIN") "/swift-crypto_Crypto.bundle"))
+    (subpath (string-append (param "BIN") "/swift-transformers_Hub.bundle"))))
+(allow file-read* resources (literal (param "PROGRAM")) (literal (param "BIN"))
+  (subpath (param "MODEL")) (subpath (param "DRAFTER"))
+  (literal "/dev/null") (literal "/dev/urandom"))
+(allow file-write* (literal "/dev/null"))
+(allow file-issue-extension
+  (require-all (extension-class "com.apple.app-sandbox.read") resources))
+(define metal-cache
+  (require-any (subpath (string-append (param "CACHE") "/com.apple.metalfe"))
+               (subpath (string-append (param "CACHE") "/com.apple.gpuarchiver"))))
+(allow file-read* metal-cache)
+(allow file-issue-extension
+  (require-all (extension-class "com.apple.app-sandbox.read" "com.apple.app-sandbox.read-write")
+               metal-cache))
+(deny network*)
+(allow network-bind network-inbound (local ip "localhost:18086"))

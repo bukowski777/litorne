@@ -1,0 +1,219 @@
+mod backend;
+mod events;
+mod request;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+use events::Events;
+use futures_util::stream;
+use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Bytes, Frame, Incoming},
+    header,
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use request::MODEL;
+use serde_json::{Value, json};
+use std::{convert::Infallible, env, process::ExitCode, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, mpsc},
+    time::{Duration, timeout},
+};
+
+const ADDR: &str = "127.0.0.1:18087";
+const MAX_BODY: usize = 1_048_576;
+const GENERATION_LIMIT: Duration = Duration::from_secs(600);
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+struct Local {
+    bearer: String,
+    upstream: String,
+    slot: Arc<Semaphore>,
+}
+
+fn read_key(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .filter(|v| (32..=128).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_graphic()))
+}
+
+fn response(code: StatusCode, mime: &str, body: Body) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONNECTION, "close")
+        .body(body)
+        .expect("constant headers")
+}
+
+fn reply(code: StatusCode, obj: Value) -> Response<Body> {
+    response(
+        code,
+        "application/json",
+        Full::new(Bytes::from(obj.to_string())).boxed_unsync(),
+    )
+}
+
+fn error(code: StatusCode, message: &'static str) -> Response<Body> {
+    let kind = if code.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    reply(code, json!({"error":{"type":kind,"message":message}}))
+}
+
+async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
+    use StatusCode as S;
+    let headers = req.headers();
+    if headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || headers.get(header::HOST).is_none_or(|v| v != ADDR)
+        || headers.get_all(header::HOST).iter().count() != 1
+    {
+        return error(S::FORBIDDEN, "Only direct loopback requests are accepted");
+    }
+    let valid_key = headers
+        .get(header::AUTHORIZATION)
+        .is_some_and(|v| bool::from(v.as_bytes().ct_eq(local.bearer.as_bytes())));
+    if !valid_key || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return error(S::UNAUTHORIZED, "Missing or invalid local API key");
+    }
+    match (req.method().as_str(), req.uri().path()) {
+        ("GET", "/health") => return reply(S::OK, json!({"status":"ok"})),
+        ("GET", "/v1/models") => {
+            return reply(
+                S::OK,
+                json!({"object":"list","data":[
+            {"object":"model","id":MODEL,"created":0,"owned_by":"local"}]}),
+            );
+        }
+        ("POST", "/v1/responses") => (),
+        _ => return error(S::NOT_FOUND, "Unsupported path or method"),
+    }
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+        || headers.contains_key(header::CONTENT_ENCODING)
+    {
+        return error(S::UNSUPPORTED_MEDIA_TYPE, "Expected uncompressed JSON");
+    }
+    let bytes = match timeout(
+        Duration::from_secs(10),
+        Limited::new(req.into_body(), MAX_BODY).collect(),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes.to_bytes(),
+        Ok(Err(_)) => return error(S::PAYLOAD_TOO_LARGE, "Invalid body or body exceeds 1 MiB"),
+        Err(_) => return error(S::REQUEST_TIMEOUT, "Request body timeout"),
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+        return error(S::BAD_REQUEST, "Invalid JSON");
+    };
+    let plan = match request::translate(&data) {
+        Ok(plan) => plan,
+        Err(msg) => return error(S::BAD_REQUEST, msg),
+    };
+    let Ok(permit) = local.slot.clone().try_acquire_owned() else {
+        return error(S::TOO_MANY_REQUESTS, "Model busy");
+    };
+    if !plan.stream {
+        let _guard = permit;
+        let mut events = Events::new(plan.tools, None);
+        return match timeout(
+            GENERATION_LIMIT,
+            backend::generate(&local.upstream, plan.body, &mut events),
+        )
+        .await
+        {
+            Ok(Ok(obj)) => reply(S::OK, obj),
+            Ok(Err(msg)) => error(S::BAD_GATEWAY, msg),
+            Err(_) => error(S::GATEWAY_TIMEOUT, "Model timeout"),
+        };
+    }
+    let (tx, rx) = mpsc::channel::<String>(32);
+    tokio::spawn(async move {
+        let _guard = permit;
+        let mut events = Events::new(plan.tools, Some(tx.clone()));
+        let result = tokio::select! {
+            _ = tx.closed() => return,
+            r = timeout(GENERATION_LIMIT, backend::generate(&local.upstream, plan.body, &mut events)) => r,
+        };
+        let message = match result {
+            Ok(Ok(_)) => return,
+            Ok(Err(msg)) => msg,
+            Err(_) => "Model timeout",
+        };
+        let _ = timeout(Duration::from_secs(2), events.failed(message)).await;
+    });
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|frame| (Ok::<_, Infallible>(Frame::data(Bytes::from(frame))), rx))
+    });
+    response(
+        S::OK,
+        "text/event-stream; charset=utf-8",
+        StreamBody::new(stream).boxed_unsync(),
+    )
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let keys = read_key("LITORNE_API_KEY").zip(read_key("ANE_FIELDFARE_API_KEY"));
+    let Some((client, upstream)) = keys.filter(|(a, b)| a != b) else {
+        eprintln!("Set two different random API keys of 32 to 128 printable ASCII characters.");
+        return ExitCode::FAILURE;
+    };
+    let local = Arc::new(Local {
+        bearer: format!("Bearer {client}"),
+        upstream,
+        slot: Arc::new(Semaphore::new(1)),
+    });
+    let Ok(listener) = TcpListener::bind(ADDR).await else {
+        eprintln!("Cannot listen on {ADDR}.");
+        return ExitCode::FAILURE;
+    };
+    let connections = Arc::new(Semaphore::new(16));
+    while let Ok((socket, _)) = listener.accept().await {
+        let Ok(guard) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let local = local.clone();
+        let _ = socket.set_nodelay(true);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let service = service_fn(move |req| {
+                let local = local.clone();
+                async move { Ok::<_, Infallible>(route(local, req).await) }
+            });
+            let mut http = http1::Builder::new();
+            http.timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(8))
+                .max_buf_size(32768)
+                .keep_alive(false);
+            let _ = timeout(
+                Duration::from_secs(630),
+                http.serve_connection(TokioIo::new(socket), service),
+            )
+            .await;
+        });
+    }
+    ExitCode::FAILURE
+}

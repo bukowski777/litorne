@@ -1,0 +1,348 @@
+use crate::request::MODEL;
+use crate::tools::{Call, Check, OPEN, Tools};
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::Sender;
+
+const CALL_LINE: &str = "\n<tool_call>";
+const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
+
+pub fn id(prefix: &str) -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("system entropy unavailable");
+    format!("{prefix}_{:032x}", u128::from_le_bytes(bytes))
+}
+
+fn part(text: &str) -> Value {
+    json!({"type":"output_text", "text":text, "annotations":[], "logprobs":[]})
+}
+
+pub struct Events {
+    pub tx: Option<Sender<String>>,
+    response: Value,
+    sequence: u64,
+    message_id: String,
+    text: String,
+    sent: usize,
+    verified: Option<(Call, u64, u64)>,
+    started: bool,
+    tools: Tools,
+}
+
+impl Events {
+    pub fn new(tools: Tools, tx: Option<Sender<String>>) -> Self {
+        Self {
+            tx,
+            tools,
+            sequence: 0,
+            message_id: id("msg"),
+            text: String::new(),
+            sent: 0,
+            verified: None,
+            started: false,
+            response: json!({"id":id("resp"), "object":"response",
+                "created_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                "model":MODEL, "status":"in_progress", "store":false, "parallel_tool_calls":false,
+                "output":[], "error":null, "incomplete_details":null, "usage":null}),
+        }
+    }
+
+    async fn emit(&mut self, kind: &str, mut event: Value) -> Check<()> {
+        if let Some(tx) = &self.tx {
+            event["type"] = Value::String(kind.to_owned());
+            event["sequence_number"] = self.sequence.into();
+            self.sequence += 1;
+            tx.send(format!("event: {kind}\ndata: {event}\n\n"))
+                .await
+                .map_err(|_| "Client disconnected")?;
+        }
+        Ok(())
+    }
+
+    async fn lifecycle(&mut self, kind: &str) -> Check<()> {
+        self.emit(kind, json!({"response":self.response})).await
+    }
+
+    pub async fn start(&mut self) -> Check<()> {
+        self.lifecycle("response.created").await?;
+        self.lifecycle("response.in_progress").await
+    }
+
+    pub async fn failed(&mut self, message: &'static str) {
+        // Close only the visible text. A rejected or partial tool candidate stays private.
+        if self.started
+            && let Ok(item) = self.end_text("incomplete").await
+        {
+            let _ = self
+                .emit(
+                    "response.output_item.done",
+                    json!({"output_index":0,"item":item}),
+                )
+                .await;
+            self.response["output"] = json!([item]);
+        }
+        self.response["status"] = "failed".into();
+        self.response["error"] = json!({"code":"server_error", "message":message});
+        let _ = self.lifecycle("response.failed").await;
+    }
+
+    pub async fn delta(&mut self, piece: &str) -> Check<()> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        self.text.push_str(piece);
+        if self.text.len() > 2_097_152 {
+            return Err("Model output too large");
+        }
+        if !self.started {
+            let beginning = self.text.trim_start();
+            if self.tools.active() && (OPEN.starts_with(beginning) || beginning.starts_with(OPEN)) {
+                if self.text.len() > 131_072 {
+                    return Err("Tool call too large");
+                }
+                return Ok(());
+            }
+            if self.tools.required {
+                return Err("Model did not supply the required call");
+            }
+            self.started = true;
+            self.emit("response.output_item.added", json!({"output_index":0, "item":{
+                "type":"message","id":self.message_id,"status":"in_progress","role":"assistant","content":[]}})).await?;
+            self.emit(
+                "response.content_part.added",
+                json!({"output_index":0, "item_id":self.message_id,
+                "content_index":0, "part":part("")}),
+            )
+            .await?;
+        }
+        let mut end = self.text.len();
+        if self.tools.active() {
+            // A tag may arrive one character at a time. Stream ordinary prose immediately,
+            // retaining only a possible line marker and the payload that follows it.
+            let pending = &self.text[self.sent..];
+            if let Some(at) = pending.find(CALL_LINE) {
+                end = self.sent + at;
+            } else if let Some(at) = pending.rfind('\n')
+                && CALL_LINE.starts_with(&pending[at..])
+            {
+                end = self.sent + at;
+            }
+        }
+        self.flush_to(end).await
+    }
+
+    async fn flush_to(&mut self, end: usize) -> Check<()> {
+        if end == self.sent {
+            return Ok(());
+        }
+        let chunk = self.text[self.sent..end].to_owned();
+        self.text_delta(chunk).await?;
+        self.sent = end;
+        Ok(())
+    }
+
+    async fn end_text(&mut self, status: &str) -> Check<Value> {
+        self.text.truncate(self.sent);
+        self.emit(
+            "response.output_text.done",
+            json!({"output_index":0, "item_id":self.message_id,
+            "content_index":0,"text":self.text,"logprobs":[]}),
+        )
+        .await?;
+        let content = part(&self.text);
+        self.emit(
+            "response.content_part.done",
+            json!({"output_index":0, "item_id":self.message_id,
+            "content_index":0, "part":content}),
+        )
+        .await?;
+        self.started = false;
+        Ok(
+            json!({"type":"message","id":self.message_id,"status":status,"role":"assistant","content":[content]}),
+        )
+    }
+
+    pub fn pending_call(&self) -> Check<Option<Call>> {
+        let pending = &self.text[self.sent..];
+        if !self.started || !self.tools.active() || !pending.starts_with(CALL_LINE) {
+            return Ok(None);
+        }
+        let prose = self.text[..self.sent].trim_end();
+        if prose.ends_with(':')
+            || prose.contains("```")
+            || prose.contains("~~~")
+            || prose.contains(OPEN)
+        {
+            return Ok(None);
+        }
+        if pending.len() > 131_072 {
+            return Err("Tool call too large");
+        }
+        self.tools.parse(pending).map(Some)
+    }
+
+    pub fn verifier(&self) -> Self {
+        Self::new(self.tools.clone(), None)
+    }
+
+    pub fn verify(
+        &mut self,
+        expected: Call,
+        retry: Self,
+        reason: &str,
+        usage: &Value,
+        timings: &Value,
+    ) -> Check<()> {
+        if reason != "stop" || retry.started || self.tools.parse(&retry.text)? != expected {
+            return Err(UNCONFIRMED);
+        }
+        let (input, output) = Self::counts(usage, timings)?;
+        self.verified = Some((expected, input, output));
+        self.text.truncate(self.sent);
+        Ok(())
+    }
+
+    async fn text_delta(&mut self, delta: String) -> Check<()> {
+        self.emit(
+            "response.output_text.delta",
+            json!({"output_index":0, "item_id":self.message_id,
+            "content_index":0, "delta":delta, "logprobs":[]}),
+        )
+        .await
+    }
+
+    async fn tool(&mut self, call: Call, index: usize) -> Check<Value> {
+        let (ty, key, prefix, delta, done) = if call.custom {
+            (
+                "custom_tool_call",
+                "input",
+                "ctc",
+                "response.custom_tool_call_input.delta",
+                "response.custom_tool_call_input.done",
+            )
+        } else {
+            (
+                "function_call",
+                "arguments",
+                "fc",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+            )
+        };
+        let iid = id(prefix);
+        let mut item = json!({"type":ty, "id":iid, "name":call.name, "call_id":id("call"),
+            "status":"in_progress", (key):""});
+        self.emit(
+            "response.output_item.added",
+            json!({"output_index":index,"item":item}),
+        )
+        .await?;
+        self.emit(
+            delta,
+            json!({"output_index":index,"item_id":iid,"delta":call.data}),
+        )
+        .await?;
+        self.emit(
+            done,
+            json!({"output_index":index,"item_id":iid,"name":call.name,(key):call.data}),
+        )
+        .await?;
+        item["status"] = "completed".into();
+        item[key] = call.data.into();
+        Ok(item)
+    }
+
+    pub fn counts(usage: &Value, timings: &Value) -> Check<(u64, u64)> {
+        let prompt = usage["prompt_tokens"]
+            .as_u64()
+            .ok_or("Missing input usage")?;
+        let tokens = usage["completion_tokens"]
+            .as_u64()
+            .ok_or("Missing output usage")?;
+        let total = prompt.checked_add(tokens).ok_or("Invalid usage")?;
+        if usage["total_tokens"].as_u64().is_some_and(|n| n != total)
+            || timings["predicted_n"].as_u64() != Some(tokens)
+            || timings["predicted_per_second"]
+                .as_f64()
+                .is_none_or(|rate| rate < 0.0)
+        {
+            return Err("Missing or inconsistent Fieldfare timings");
+        }
+        Ok((prompt, tokens))
+    }
+
+    pub async fn finish(&mut self, reason: &str, usage: &Value, timings: &Value) -> Check<Value> {
+        let incomplete = match reason {
+            "length" => true,
+            "stop" => false,
+            _ => return Err("Unexpected termination"),
+        };
+        let status = if incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        let (mut prompt, mut tokens) = Self::counts(usage, timings)?;
+        if let Some((_, input, output)) = &self.verified {
+            prompt = prompt.checked_add(*input).ok_or("Invalid usage")?;
+            tokens = tokens.checked_add(*output).ok_or("Invalid usage")?;
+        }
+        let total = prompt.checked_add(tokens).ok_or("Invalid usage")?;
+        self.response["usage"] = json!({"input_tokens":prompt, "output_tokens":tokens, "total_tokens":total,
+            "input_tokens_details":{"cached_tokens":0}, "output_tokens_details":{"reasoning_tokens":0}});
+        let mut stats = json!({});
+        for key in [
+            "predicted_n",
+            "predicted_per_second",
+            "predicted_ms",
+            "prompt_n",
+            "prompt_ms",
+            "prompt_per_second",
+        ] {
+            if timings[key].is_number() {
+                stats[key] = timings[key].clone();
+            }
+        }
+        self.response["timings"] = if self.verified.is_some() {
+            json!({"prompt_n":prompt,"predicted_n":tokens,"model_requests":2})
+        } else {
+            stats
+        };
+        let item = if self.started {
+            self.flush_to(self.text.len()).await?;
+            self.end_text(status).await?
+        } else {
+            if incomplete || !self.tools.active() || self.text.trim().is_empty() {
+                return Err("Empty response or unfinished tool call");
+            }
+            self.tool(self.tools.parse(&self.text)?, 0).await?
+        };
+        self.emit(
+            "response.output_item.done",
+            json!({"output_index":0,"item":item}),
+        )
+        .await?;
+        let mut output = vec![item];
+        if let Some((call, _, _)) = self.verified.take() {
+            let tool = self.tool(call, 1).await?;
+            self.emit(
+                "response.output_item.done",
+                json!({"output_index":1,"item":tool}),
+            )
+            .await?;
+            output.push(tool);
+        }
+        self.response["output"] = Value::Array(output);
+        self.response["status"] = status.into();
+        if incomplete {
+            self.response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        self.lifecycle(if incomplete {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        })
+        .await?;
+        Ok(self.response.take())
+    }
+}

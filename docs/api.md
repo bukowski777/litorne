@@ -1,0 +1,77 @@
+# Local API
+
+[← Litorne](../README.md) · [Setup](setup.md) · [Security boundaries](../SECURITY.md)
+
+Start the server in a terminal after building Litorne and linking Fieldfare. Use a fresh key, keep it out of logs, and leave the launcher running. The example uses a subshell so the key disappears when it exits.
+
+```sh
+(
+  set -eu
+  export LITORNE_API_KEY="$(/usr/bin/openssl rand -hex 32)"
+  ./launch.py --backend ./examples/fieldfare --serve &
+  server=$!
+  trap 'kill -TERM "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+  request() {
+    printf 'Authorization: Bearer %s\n' "$LITORNE_API_KEY" |
+      curl --noproxy '*' -fsS -H @- "$@"
+  }
+  until request --max-time 2 http://127.0.0.1:18087/health 2>/dev/null
+  do
+    kill -0 "$server" 2>/dev/null || exit 1
+    sleep 1
+  done
+  request -N -H 'Content-Type: application/json' \
+    -d '{"model":"gemma-4-26b-a4b-it","input":"Write a haiku about a thrush.","max_output_tokens":128,"stream":true,"store":false}' \
+    http://127.0.0.1:18087/v1/responses
+)
+```
+
+For a warm Codex client, replace the final `request -N` command and its continuation lines with `./launch.py --connect 'What does this project do?'`. Add `--json` before the prompt for JSONL events from Codex. Each invocation starts a new conversation.
+
+## Contract
+
+All routes require `Authorization: Bearer <key>` and the literal host `127.0.0.1:18087`. There is no browser API. Use a direct loopback connection without a proxy.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Bridge liveness |
+| GET | `/v1/models` | The single supported model |
+| POST | `/v1/responses` | A text turn or tool call |
+
+- Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. API clients supply their own instructions. The Codex model catalog is client-side.
+- Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 4,096 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
+- `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.
+- Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported.
+
+## Tools
+
+A client can declare a function with a JSON object schema. The snippet below uses an example client-side tool.
+
+```json
+{
+  "model": "gemma-4-26b-a4b-it",
+  "input": "Look up record 3.",
+  "store": false,
+  "tool_choice": "required",
+  "tools": [{
+    "type": "function",
+    "name": "lookup",
+    "parameters": {
+      "type": "object",
+      "properties": { "n": { "type": "integer" } },
+      "required": ["n"],
+      "additionalProperties": false
+    }
+  }]
+}
+```
+
+Litorne checks a single model-generated call per turn against the tools the client declared. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Incomplete calls, unknown tools and privilege overrides are rejected.
+
+### When a model writes an introduction before a tool call
+
+The usual path is one standalone call. In automatic mode, a complete trailing call on its own line after prose is ambiguous. Litorne holds back the markup and requests at most one separate generation from the original history, without adding the proposed call to it. Only a matching standalone result with the same validated name and arguments can become a call. A mismatch fails the response. Inline examples, fenced blocks and examples introduced with a colon stay as text.
+
+On confirmation, the response contains the introductory message at output index 0 and the call at index 1. Clients should examine the entire output list. Both generations share the output budget. Usage totals include both generations and `timings.model_requests` is 2. A confirmation can add latency. Litorne never schedules background work after the turn ends.
+
+The schema subset covers properties, required fields, additional properties, types, enums, constants, numeric bounds and lengths. References and schema composition are unsupported. Custom grammars remain the caller's responsibility. The [HTTP tests](../tests/protocol.py) demonstrate a full call and result exchange, invalid arguments and interrupted streams.

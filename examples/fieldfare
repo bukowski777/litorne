@@ -1,0 +1,64 @@
+#!/usr/bin/python3 -I
+"""Start a separately installed, pinned Fieldfare build with Metal and DFlash."""
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def main():
+    if sys.argv[1:] not in (["--serve"], ["--check"]):
+        sys.exit("Use --check to verify the installation or --serve through launch.py.")
+
+    root = Path.home() / ".local/share/litorne"
+    program = (root / "server").resolve(strict=True)
+    model = (root / "gemma4.gturbo").resolve(strict=True)
+    drafter = (root / "dflash").resolve(strict=True)
+    if not program.is_file() or not os.access(program, os.X_OK):
+        sys.exit("The server must be an executable file.")
+    if not model.is_dir() or not (drafter / "fieldfare-dflash-int4.bin").is_file():
+        sys.exit("Expected a .gturbo model directory and a converted DFlash checkpoint.")
+
+    expected = (root / "server.sha256").read_text(encoding="ascii").strip()
+    digest = hashlib.sha256()
+    with program.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        sys.exit("Fieldfare SHA-256 mismatch. Verify the installation before updating the pin.")
+    if sys.argv[1] == "--check":
+        print("Fieldfare executable matches its pin. Model and drafter paths are present.")
+        return
+
+    key = os.environ.get("ANE_FIELDFARE_API_KEY", "")
+    if not (32 <= len(key) <= 128 and key.isascii() and key.isprintable() and " " not in key):
+        sys.exit("Use launch.py to start the engine with a temporary key.")
+    sandbox = "/usr/bin/sandbox-exec"
+    profile = Path(__file__).resolve().with_name("engine.sb")
+    cache = subprocess.check_output(
+        ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"], text=True, timeout=5
+    ).strip()
+    args = [sandbox, "-f", str(profile)]
+    for name, path in {
+        "PROGRAM": program, "BIN": program.parent, "MODEL": model, "DRAFTER": drafter,
+        "CACHE": Path(cache).resolve(strict=True),
+    }.items():
+        args.extend(["-D", f"{name}={path}"])
+    args.extend([
+        str(program), "--model", str(model), "--drafter", str(drafter),
+        "--backend", "metal", "--max-context", "32768", "--temperature", "0",
+        "--host", "127.0.0.1", "--port", "18086",
+    ])
+    os.execve(sandbox, args, {
+        "HOME": str(root), "CFFIXED_USER_HOME": str(root), "PATH": "/usr/bin:/bin",
+        "LANG": "en_US.UTF-8", "ANE_FIELDFARE_API_KEY": key,
+    })
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        sys.exit(f"Fieldfare setup error: {error}")

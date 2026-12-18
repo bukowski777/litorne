@@ -1,0 +1,17 @@
+/target/
+__pycache__/
+*.pyc
+.DS_Store
+.env*
+*.log
+*.gguf
+*.bin
+*.safetensors
+*.gturbo
+*.gturbo/
+*.zip
+*.bundle/
+*.patch
+.waylog/
+.codex/
+*.pem

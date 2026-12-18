@@ -1,0 +1,22 @@
+[package]
+name = "litorne"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A local Responses API bridge between Codex CLI and Fieldfare on Apple Silicon"
+license = "Apache-2.0"
+repository = "https://github.com/bukowski777/litorne"
+readme = "README.md"
+
+[dependencies]
+getrandom = "0.4.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+serde_json = "1.0.157"
+subtle = "2.6.1"
+tokio = { version = "1.54.1", features = ["macros", "rt", "net", "time", "sync"] }
+futures-util = { version = "0.3.34", default-features = false }
+
+[profile.release]
+strip = true

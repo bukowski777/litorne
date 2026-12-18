@@ -1,0 +1,1 @@
+Écris un module Python 3 complet qui analyse des lignes CSV de commandes avec identifiant, date ISO, montant et devise. Valide les entrées, gère les erreurs, les doublons et les montants décimaux puis produis un bilan mensuel par devise. Utilise uniquement la bibliothèque standard. Fournis ensuite dix tests unitaires avec unittest. Commence directement par le code.

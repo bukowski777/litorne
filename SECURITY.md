@@ -1,0 +1,29 @@
+# Security boundaries
+
+Litorne is experimental. Use a project with no credentials or private data when evaluating it.
+
+## What runs where
+
+Review `--backend` before use. The launcher script itself starts with your account’s normal file and network permissions, your real `HOME` and the temporary engine key. The example applies `engine.sb` only when it replaces itself with the Fieldfare server. A compromised launcher could act before that point.
+
+| Component | Boundary |
+| --- | --- |
+| Fieldfare | A separate executable. The example pins its SHA-256, loads the configured files and accepts connections on `127.0.0.1:18086`. A replacement backend must provide its own confinement. |
+| Rust bridge | Accepts direct loopback requests on `127.0.0.1:18087` and connects only to Fieldfare. It rejects browser-origin headers, unexpected hosts, compressed requests, missing keys and request bodies over 1 MiB. |
+| Codex client | Uses a temporary home and model profile. Startup update checks, analytics, web search, hooks, plugins and secondary agents are disabled for the session. |
+| Codex tools | Codex applies its own read-only command policy and disables tool network access. The bridge validates the request and never executes model-generated commands. |
+
+The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
+
+## What remains possible
+
+- The CLI process retains its normal operating-system rights. Its command sandbox permits some system and temporary paths. Read-only access is sufficient to disclose data. The profile denies common workspace paths such as `.env`, `.ssh`, `.aws` and `.codex`, but cannot recognize every secret.
+- Prompt injection is possible through project files, instructions and tool output. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
+- When prose precedes a proposed call, [format confirmation](docs/api.md#when-a-model-writes-an-introduction-before-a-tool-call) is another generation from the same model. It cannot grant permissions or substitute for human review.
+- A malicious process under the same account could read process state or modify local files. The digest covers the server executable only. Use a separate macOS account when stronger isolation is needed.
+- Apple has deprecated `sandbox-exec`. Check the profiles on your macOS release. Keep the launcher’s failure behavior intact if a sandbox is unavailable.
+- The model’s answer about its hardware reflects the session instructions. Check the actual processes, files and sockets for an independent observation.
+
+## Reporting a concern
+
+Use [GitHub private vulnerability reporting](https://github.com/bukowski777/litorne/security/advisories/new) if enabled. If unavailable, open a public issue requesting a private channel without disclosing sensitive details. Include versions and a minimal reproduction with synthetic input only when using a private channel.
