@@ -23,13 +23,27 @@ Build the release binary and [prepare Fieldfare](setup.md). From a normal macOS 
 )
 ```
 
+To measure the write-enabled profile, replace the last command inside the subshell with `/usr/bin/python3 -I tests/benchmark.py --workspace-write`. Both profiles use the same task and leave the input file unchanged. To test a real write separately, stop the shared server and run `/usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare --workspace-write`. It verifies a copy of a random value on disk in a temporary project.
+
 One arithmetic request warms the server. Three fresh Codex clients each read a file through `exec_command` and generate a Python module and tests from the same French prompt. The benchmark verifies one successful file read, a completed turn and the presence of `def `, `unittest` and `Decimal`. It never runs generated code. These checks do not establish that the generated program is correct.
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
-## Reference run · 18 December 2026
+## Comparing permissions · 18 December 2026
 
-Apple M5 with 32 GB unified memory, macOS 27.3, Metal, Gemma 4 26B-A4B IT in 4 bits, Codex CLI 0.178.0, Litorne 0.1.0, temperature zero, 32,768-token context. The Mac was on AC power. The test used ports 18096 and 18097 to keep a second session intact. Only the port numbers differed from the published launcher and bridge.
+Apple M5 with 32 GB unified memory, macOS 27.3, Metal, Gemma 4 26B-A4B IT in 4 bits, Codex CLI 0.178.0, temperature zero, 32,768-token context. The Mac ran on battery with Edge open. We used ports 18096 and 18097 to keep another local session intact.
+
+| Client profile | Turn 1 | Turn 2 | Turn 3 | Median tokens/s | Server startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Previous release](https://github.com/bukowski777/litorne/commit/a7de8f7e18491cfe7e41dab28818cc771cf6f1f5), read-only | 46.10 | 48.73 | 45.57 | 46.10 | 4.23 s |
+| Current read-only default | 51.50 | 51.13 | 49.22 | **51.13** | 3.64 s |
+| Current `--workspace-write` | 51.08 | 50.65 | 51.18 | **51.08** | 3.55 s |
+
+Both current profiles met the median target on this workload. One read-only turn fell below 50 tokens/s. Three turns per profile cannot establish a minimum speed, a speedup from the change or the time needed to edit a particular project.
+
+## Earlier AC power run · 18 December 2026
+
+The following measurements cover the initial release (`a7de8f7`) on the same Mac with Edge closed and the second session idle.
 
 | Warm turn | Output tokens | Wall time | Tokens/s |
 | --- | ---: | ---: | ---: |
@@ -41,7 +55,7 @@ The median was **63.89 tokens/s** across three warm turns. Starting the server t
 
 The external Fieldfare build used local changes to the draft vocabulary and expert selection, with up to six draft tokens per step. Those changes and weights are not included in Litorne. A stock engine can produce different timings and text.
 
-## How much did the results vary?
+### How much did the earlier results vary?
 
 Each row uses three warm turns of the same task. The last three rows use the same release code.
 

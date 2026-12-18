@@ -1,4 +1,4 @@
-"""Live read-only tool round trip. Requires the real Codex CLI, model and launcher."""
+"""Test a real Codex tool call on synthetic files, optionally verifying a write."""
 
 import argparse
 import json
@@ -9,11 +9,14 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-parser = argparse.ArgumentParser(description=__doc__)
+parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
 parser.add_argument("--backend", type=Path, required=True)
+parser.add_argument("--workspace-write", action="store_true", help="Verify a copy in a temporary project")
 args = parser.parse_args()
+flags = ["--workspace-write"] if args.workspace_write else []
+command = "cat preuve.txt | tee copie.txt" if args.workspace_write else "cat preuve.txt"
 cmd = ["/usr/bin/python3", "-I", ROOT / "launch.py", "--backend", args.backend.resolve(strict=True),
-       "--json", "Utilise exec_command pour exécuter cat preuve.txt, puis réponds uniquement par le "
+       *flags, "--json", f"Utilise exec_command pour exécuter {command}, puis réponds uniquement par le "
                  "contenu exact de ce fichier. Ne devine jamais."]
 with tempfile.TemporaryDirectory() as work:
     proof = secrets.token_hex(8)
@@ -33,5 +36,9 @@ with tempfile.TemporaryDirectory() as work:
     if (proc.returncode or not ran or items[-1].get("text", "").strip() != proof
             or entries[-1]["type"] != "turn.completed"):
         raise SystemExit("FAIL: missing command, incorrect result or incomplete turn")
-    print(json.dumps({"passed": True, "cold_seconds": time.monotonic() - start,
+    copy = Path(work) / "copie.txt"
+    if args.workspace_write and (copy.is_symlink() or not copy.is_file() or copy.read_text() != proof + "\n"):
+        raise SystemExit("FAIL: missing or incorrect workspace copy")
+    print(json.dumps({"passed": True, "workspace_write": args.workspace_write,
+                      "cold_seconds": time.monotonic() - start,
                       "usage": entries[-1]["usage"]}))

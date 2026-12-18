@@ -71,7 +71,7 @@ def body(**updates):
     return {"model": MODEL, "input": "Bonjour", "store": False, **updates}
 
 
-class TestBridge(unittest.TestCase):
+class LocalBridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mock = http.server.ThreadingHTTPServer(("127.0.0.1", 18086), Local)
@@ -102,6 +102,8 @@ class TestBridge(unittest.TestCase):
         self.mock.code, self.mock.done, self.mock.finish = 200, True, "stop"
         self.mock.replies, self.mock.chunks, self.mock.usages = None, None, None
 
+
+class TestBridge(LocalBridge):
     def response(self, **kw):
         status, raw = request(body(**kw))
         self.assertEqual(status, 200, raw[:200])

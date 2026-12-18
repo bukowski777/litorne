@@ -1,5 +1,6 @@
 """Time three Codex requests with a real file read on a warm local engine."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -29,9 +30,10 @@ def measure(log, seconds):
             "answer_sha256": hashlib.sha256(messages[-1].encode()).hexdigest()}
 
 
-def run(work, prompt):
+def run(work, prompt, workspace_write):
+    flags = ["--workspace-write"] if workspace_write else []
     start = perf_counter()
-    proc = subprocess.Popen([ROOT / "launch.py", "--connect", "--json", prompt], cwd=work,
+    proc = subprocess.Popen([ROOT / "launch.py", "--connect", *flags, "--json", prompt], cwd=work,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     try:
@@ -47,16 +49,20 @@ def run(work, prompt):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--workspace-write", action="store_true",
+                        help="Use the write-enabled client with the same read-only workload")
+    args = parser.parse_args()
     if not os.environ.get("LITORNE_API_KEY"):
         raise ValueError("Set LITORNE_API_KEY and start the server with --serve.")
     prompt = (ROOT / "tests/workload.txt").read_text().strip()
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as work:
         (Path(work) / "question.txt").write_text(prompt)
-        run(work, "Réponds uniquement par le résultat de 37 × 19 − 14. Aucun outil.")
-        results = [measure(*run(work, TASK)) for _ in range(3)]
+        run(work, "Réponds uniquement par le résultat de 37 × 19 − 14. Aucun outil.", args.workspace_write)
+        results = [measure(*run(work, TASK, args.workspace_write)) for _ in range(3)]
     speed = median(row["tps_with_cli_and_tools"] for row in results)
     print(json.dumps({"runs": results, "median_e2e_tps": speed, "target_tps": 50,
-                      "passed": speed >= 50}, indent=2))
+                      "workspace_write": args.workspace_write, "passed": speed >= 50}, indent=2))
     return 0 if speed >= 50 else 1
 
 

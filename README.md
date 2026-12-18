@@ -1,17 +1,18 @@
 <p align="center">
-  <img src="assets/litorne.png" width="136" height="136" alt="Litorne, a fieldfare with a chestnut wing and a small terminal chevron">
+  <img src="assets/litorne.png" width="136" height="136" alt="Litorne, a fieldfare with a chevron on its wing and three connected breast spots">
 </p>
 
 <h1 align="center">Litorne</h1>
 
 <p align="center"><strong>A lightweight bridge for local AI on Mac.</strong><br>
-Use Gemma 4 in Codex CLI with streaming responses and read-only tools.</p>
+Run Gemma 4 in Codex CLI. Read a project or opt into local edits.</p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/setup.md">Fieldfare setup</a> ·
   <a href="docs/api.md">API</a> ·
   <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="README.fr.md" lang="fr">Français</a>
 </p>
 
@@ -64,7 +65,17 @@ cd /path/to/your/project
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
 
-Try asking *“Read README.md and tell me how to run the tests.”* To verify a real tool round trip, run `/usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare` from the repository after closing the interactive session.
+The default session is **read-only**. Try asking *“Read README.md and tell me how to run the tests.”*
+
+### 4. Allow edits for one session
+
+Quit the previous session and run this command from the project directory.
+
+```sh
+"$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
+```
+
+Codex can now create, edit and delete ordinary files in that directory and its subdirectories. Start with a clean working tree or a disposable copy. Review the diff before committing. Tool networking stays off. Omit the flag next time to return to read-only access. See [permissions and verification](docs/setup.md#choose-what-codex-can-change).
 
 > [!IMPORTANT]
 > Read-only access can still expose confidential files. Start with a clean project directory. Keep both services bound to loopback. Review the [sandbox boundaries](SECURITY.md) before using your own data.
@@ -75,7 +86,7 @@ Try asking *“Read README.md and tell me how to run the tests.”* To verify a 
 | --- | --- |
 | Responses | Streaming SSE or a single JSON response, text input and output |
 | Tool calls | One declared function or custom tool per turn, with results carried in the next request |
-| Codex CLI | Interactive sessions, one-shot prompts and JSONL output with a temporary profile |
+| Codex CLI | Interactive sessions, one-shot prompts and JSONL output. Read-only by default, project edits by opt-in |
 | Local inference | One generation at a time, 32,768-token reference context, temperature zero |
 
 Image input, hosted tools, parallel tool calls, live web search and stored conversations are outside the current scope. See the [request contract](docs/api.md) for supported fields, errors and examples.
@@ -86,7 +97,7 @@ Image input, hosted tools, parallel tool calls, live web search and stored conve
 
 ## Why Litorne?
 
-*Grive litorne* is French for [fieldfare](https://www.oiseaux.net/oiseaux/grive.litorne.html). The name nods to the engine that inspired this project. The small chevron in the wing is a nod to the terminal.
+*Grive litorne* is French for [fieldfare](https://www.oiseaux.net/oiseaux/grive.litorne.html), a nod to the Fieldfare engine. The wing carries a terminal chevron and three connected spots on the breast suggest a neural network.
 
 ## License and credits
 

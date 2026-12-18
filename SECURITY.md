@@ -11,9 +11,15 @@ Review `--backend` before use. The launcher script itself starts with your accou
 | Fieldfare | A separate executable. The example pins its SHA-256, loads the configured files and accepts connections on `127.0.0.1:18086`. A replacement backend must provide its own confinement. |
 | Rust bridge | Accepts direct loopback requests on `127.0.0.1:18087` and connects only to Fieldfare. It rejects browser-origin headers, unexpected hosts, compressed requests, missing keys and request bodies over 1 MiB. |
 | Codex client | Uses a temporary home and model profile. Startup update checks, analytics, web search, hooks, plugins and secondary agents are disabled for the session. |
-| Codex tools | Codex applies its own read-only command policy and disables tool network access. The bridge validates the request and never executes model-generated commands. |
+| Codex tools | Codex applies a per-client filesystem policy. Commands are read-only by default. An explicit `--workspace-write` allows changes in the current project. Command networking stays disabled. The bridge validates tool calls and never executes commands. |
 
 The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
+
+## Opting into edits
+
+Launch from a dedicated project directory. With `--workspace-write`, commands can create, overwrite and delete ordinary project files. Use version control or a backup. Review changes, including untracked files and any code or scripts that might run later. Quitting the client discards its permission settings. File changes persist.
+
+Both profiles keep the system temporary roots read-only outside the workspace. They deny access to `.env`, `.env.*` and the `.ssh`, `.aws` and `.codex` directories inside the project. The project’s `.git` and `.agents` directories stay read-only. The launcher rejects the write flag on a server-only invocation. Clients of a shared server choose their permissions independently. [Test the boundary](docs/setup.md#verify-the-boundaries) on your version of macOS and Codex CLI.
 
 ## What remains possible
 

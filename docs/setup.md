@@ -47,9 +47,33 @@ This one-time setup stops if the runtime directory already exists. Inspect the l
 ./launch.py --backend ./examples/fieldfare
 ```
 
-To work in a different directory, use absolute paths for both the launcher and the backend. The folder you start from becomes the read-only Codex workspace.
+To work in a different directory, use absolute paths for both the launcher and the backend. The folder you start from becomes the Codex workspace.
 
 The launcher reads the Apple chip name for the temporary model catalog. If it cannot identify the chip, the catalog says *Apple Silicon*. The model family, quantization and use of DFlash come from the reference profile. Edit [gemma4.json](../gemma4.json) if your setup differs. Restart Codex to reload the profile.
+
+## Choose what Codex can change
+
+| Client invocation | Project access |
+| --- | --- |
+| `./launch.py --backend ./examples/fieldfare` | Read-only |
+| `./launch.py --backend ./examples/fieldfare --workspace-write` | Read and write ordinary project files |
+| `./launch.py --connect` | Read-only on a running server |
+| `./launch.py --connect --workspace-write` | Write access for this client only |
+
+Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access.
+
+Choose a dedicated project directory and back up your work. Write access permits deletion and overwriting. It does not grant network access to commands. See [Security](../SECURITY.md) for the protected paths and limits.
+
+### Verify the boundaries
+
+Run these checks from the Litorne checkout in a normal macOS terminal with both ports free. The first uses the real Codex CLI and Rust bridge with a simulated model. It checks the resulting files and an independent local network listener. The second uses your installed model to copy a random value between two files in a temporary project.
+
+```sh
+/usr/bin/python3 -I tests/permissions.py
+/usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare --workspace-write
+```
+
+Omit `--workspace-write` from the second command to test a real read-only turn. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
 
 ## Use your own backend
 

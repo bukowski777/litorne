@@ -14,13 +14,49 @@ import launch  # noqa: E402
 
 
 class Profile(unittest.TestCase):
-    def instructions(self, brand=None, error=None):
+    def test_write_flag_is_explicit_and_client_only(self):
+        def launch_args(*args):
+            return subprocess.run([sys.executable, "-I", ROOT / "launch.py", *args],
+                                  env={}, capture_output=True, text=True, timeout=5)
+
+        self.assertIn("--workspace-write", launch_args("--help").stdout)
+        short = launch_args("--connect", "--workspace")
+        self.assertEqual(short.returncode, 2)
+        self.assertIn("unrecognized arguments", short.stderr)
+        server = launch_args("--serve", "--backend", "unused", "--workspace-write")
+        self.assertEqual(server.returncode, 2)
+        self.assertIn("--workspace-write", server.stderr)
+        self.assertIn("--serve", server.stderr)
+
+    def test_write_mode_rejects_home_and_filesystem_root(self):
+        with tempfile.TemporaryDirectory() as home:
+            for directory in (home, "/"):
+                with self.subTest(directory=directory):
+                    result = subprocess.run(
+                        [sys.executable, "-I", ROOT / "launch.py", "--connect", "--workspace-write"],
+                        cwd=directory, env={"HOME": home}, capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("project directory", result.stderr)
+
+    def instructions(self, brand=None, error=None, write=False):
         with tempfile.TemporaryDirectory() as work, patch.object(
             launch.subprocess, "check_output", return_value=brand, side_effect=error
         ):
-            catalog = launch.session_catalog(Path(work))
+            catalog = launch.session_catalog(Path(work), workspace_write=write)
             self.assertEqual(catalog.parent, Path(work))
             return json.loads(catalog.read_text())["models"][0]["base_instructions"]
+
+    def test_write_guidance_is_session_specific(self):
+        initial = json.loads((ROOT / "gemma4.json").read_text())
+        read = self.instructions("Apple M5")
+        write = self.instructions("Apple M5", write=True)
+        self.assertIn("workspace-write", write)
+        self.assertIn("Apple M5", write)
+        self.assertIn('<tool_call>{"name":"exec_command"', write)
+        self.assertNotIn("workspace-write", read)
+        self.assertEqual(self.instructions("Apple M5"), read)
+        self.assertEqual(json.loads((ROOT / "gemma4.json").read_text()), initial)
 
     def test_machine_and_model(self):
         for chip in ("Apple M5", "Apple M4 Pro", "Apple M3 Max", "Apple M2 Ultra"):

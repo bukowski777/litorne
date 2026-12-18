@@ -1,17 +1,18 @@
 <p align="center">
-  <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, au plumage roux et au chevron en forme d’invite de terminal">
+  <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, avec un chevron sur l’aile et trois taches reliées sur le poitrail">
 </p>
 
 <h1 align="center">Litorne</h1>
 
 <p align="center"><strong>Une passerelle légère pour l’IA locale sur Mac.</strong><br>
-Utilisez Gemma 4 dans Codex CLI avec des réponses en continu et des outils en lecture seule.</p>
+Utilisez Gemma 4 dans Codex CLI pour lire un projet ou autoriser les modifications locales.</p>
 
 <p align="center">
   <a href="README.md" lang="en">English</a> ·
   <a href="docs/setup.md">Installation du moteur</a> ·
   <a href="docs/api.md">API</a> ·
-  <a href="SECURITY.md">Sécurité</a>
+  <a href="SECURITY.md">Sécurité</a> ·
+  <a href="CONTRIBUTING.md">Contribuer</a>
 </p>
 
 ---
@@ -52,6 +53,18 @@ cd /chemin/vers/le/projet
 
 Le lanceur crée un profil Codex temporaire et deux clés distinctes. Il relève le nom de la puce pour les instructions de session. À la fermeture de Codex, il arrête les deux services qu’il a lancés.
 
+## Autoriser les modifications
+
+La **lecture seule** est le mode par défaut. Pour autoriser les modifications pendant une session, quittez la session précédente puis exécutez la commande suivante depuis le dossier du projet.
+
+```sh
+"$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
+```
+
+Codex peut alors créer, modifier et supprimer les fichiers ordinaires du dossier courant et de ses sous-dossiers. Le réseau des outils reste désactivé. Commencez avec un projet sauvegardé et vérifiez les changements avec `git status` et `git diff`. Au lancement suivant, omettez l’option pour revenir en lecture seule.
+
+Avec un moteur déjà lancé par `--serve`, ajoutez l’option à `--connect` pour chaque client qui a besoin d’écrire. Consultez le [guide des permissions et des tests](docs/setup.md#choose-what-codex-can-change).
+
 > [!IMPORTANT]
 > Un fichier accessible en lecture peut contenir un secret. Choisissez un dossier de travail sans information confidentielle. Conservez les services sur `127.0.0.1` et consultez les [limites du confinement](SECURITY.md).
 
@@ -63,6 +76,6 @@ Le [banc d’essai](docs/benchmark.md) chronomètre trois réponses de programma
 
 ## Origine et licence
 
-La [grive litorne](https://www.oiseaux.net/oiseaux/grive.litorne.html) s’appelle *fieldfare* en anglais. Le chevron dans son aile rappelle l’invite du terminal.
+La [grive litorne](https://www.oiseaux.net/oiseaux/grive.litorne.html) s’appelle *fieldfare* en anglais. Le chevron dans son aile rappelle l’invite du terminal. Les trois taches reliées sur son poitrail évoquent un réseau de neurones.
 
 Litorne est un projet indépendant sous [licence Apache 2.0](LICENSE). Consultez la [provenance des composants](UPSTREAM.md) et les [crédits](NOTICE).

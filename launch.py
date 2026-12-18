@@ -84,8 +84,8 @@ def start(stack, backend, key):
     return engine, bridge
 
 
-def session_catalog(home):
-    """Keep the hardware hint local to this session and strictly data-only."""
+def session_catalog(home, workspace_write):
+    """Keep hardware and tool guidance local to this client."""
     catalog = json.loads((ROOT / "gemma4.json").read_text(encoding="utf-8"))
     try:
         chip = subprocess.check_output(
@@ -97,12 +97,20 @@ def session_catalog(home):
     if re.fullmatch(r"Apple M[0-9]{1,2}(?: Pro| Max| Ultra)?", chip):
         model = catalog["models"][0]
         model["base_instructions"] = model["base_instructions"].replace("Apple Silicon", chip)
+    if workspace_write:
+        catalog["models"][0]["base_instructions"] += (
+            "\nThis session allows workspace-write for ordinary project files only. "
+            "Use the declared tools to make requested edits, then verify the result. "
+            "Do not touch protected paths or use the network. "
+            "For exec_command, copy this exact format, changing only the command:\n"
+            '<tool_call>{"name":"exec_command","arguments":{"cmd":"pwd"}}</tool_call>'
+        )
     path = home / "gemma4.json"
     path.write_text(json.dumps(catalog), encoding="utf-8")
     return path
 
 
-def cli(stack, key, prompt, as_json):
+def cli(stack, key, prompt, as_json, workspace_write):
     home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="local-codex-"))).resolve()
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
@@ -117,21 +125,30 @@ def cli(stack, key, prompt, as_json):
         if as_json:
             cmd += ["--json"]
     cmd += ["-m", MODEL]
-    # Allow Codex's own filesystem helper to start from its resolved Homebrew path.
-    filesystem = ('{":minimal"="read",' + json.dumps(str(codex), ensure_ascii=False) +
-                  '="read",":workspace_roots"={"."="read","**/.env"="deny","**/.env.*"="deny",'
-                  '"**/.ssh"="deny","**/.aws"="deny","**/.codex"="deny"}}')
+    # Keep temporary directories read-only even when the project is under /tmp.
+    profile = "gemma_workspace" if workspace_write else "gemma_readonly"
+    access = "write" if workspace_write else "read"
+    filesystem = (
+        '{":minimal"="read",":slash_tmp"="read",":tmpdir"="read",'
+        + json.dumps(str(codex), ensure_ascii=False) + '="read",":workspace_roots"={'
+        f'"."="{access}",".git"="read",".agents"="read",'
+        '"**/.env"="deny","**/.env.*"="deny","**/.ssh"="deny",'
+        '"**/.aws"="deny","**/.codex"="deny",'
+        # A glob matching the directory alone does not cover every descendant.
+        '"**/.ssh/**"="deny","**/.aws/**"="deny","**/.codex/**"="deny",'
+        '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}}'
+    )
     for feature in ["apps", "plugins", "hooks", "goals", "multi_agent", "view_image", "shell_snapshot"]:
         cmd += ["--disable", feature]
     for config in [
-        'default_permissions="gemma_readonly"',
-        "permissions.gemma_readonly.filesystem=" + filesystem,
-        "permissions.gemma_readonly.network.enabled=false",
+        f'default_permissions="{profile}"',
+        f"permissions.{profile}.filesystem=" + filesystem,
+        f"permissions.{profile}.network.enabled=false",
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
         'shell_environment_policy.inherit="core"',
         'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
-        "model_catalog_json=" + json.dumps(str(session_catalog(home)), ensure_ascii=False),
+        "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
         'model_providers.litorne={name="Litorne",base_url="http://127.0.0.1:18087/v1",'
         'env_key="LITORNE_API_KEY",wire_api="responses",request_max_retries=0,'
@@ -146,14 +163,21 @@ def cli(stack, key, prompt, as_json):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--backend", type=Path, help="Trusted Fieldfare launcher accepting --serve")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--serve", action="store_true", help="Serve only, requires LITORNE_API_KEY")
     mode.add_argument("--connect", action="store_true", help="Use an already running local --serve instance")
+    parser.add_argument("--workspace-write", action="store_true",
+                        help="Allow this Codex client to edit the current project (default: read-only)")
     parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
     parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
     args = parser.parse_args()
+    if args.workspace_write:
+        if args.serve:
+            parser.error("--workspace-write applies to a client, not --serve")
+        if Path.cwd() in (Path("/"), Path.home().resolve()):
+            parser.error("Start --workspace-write in a project directory")
     if args.serve and (args.prompt is not None or args.json) or args.json and args.prompt is None:
         parser.error("Choose --serve, [--json] PROMPT or interactive mode.")
     if not args.connect and not args.backend:
@@ -172,7 +196,9 @@ def main():
             parser.error(f"Cannot find Codex at {CODEX}")
         services = () if args.connect else start(stack, args.backend.resolve(strict=True), key)
         print("Litorne · Gemma 4 · Fieldfare · http://127.0.0.1:18087/v1 · local", file=sys.stderr, flush=True)
-        client = None if args.serve else cli(stack, key, args.prompt, args.json)
+        if args.workspace_write:
+            print(f"workspace-write · {Path.cwd()}", file=sys.stderr, flush=True)
+        client = None if args.serve else cli(stack, key, args.prompt, args.json, args.workspace_write)
         while all(proc.poll() is None for proc in services):
             if client is not None:
                 try:
