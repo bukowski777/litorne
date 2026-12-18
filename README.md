@@ -10,6 +10,7 @@ Run Gemma 4 in Codex CLI. Read a project or opt into local edits.</p>
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/setup.md">Fieldfare setup</a> ·
+  <a href="optimizations/README.md">M5 profile</a> ·
   <a href="docs/api.md">API</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
@@ -27,7 +28,7 @@ Codex CLI  ── /v1/responses ──▶  Litorne  ── /v1/chat/completions 
 
 **Experimental · macOS · Apple Silicon**
 
-The reference setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. The server, weights and Codex CLI are separate installations. This repository distributes the bridge, launchers, sandbox profiles and tests.
+The reference setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. The server, weights and Codex CLI are separate installations. Use a compatible Fieldfare build or [rebuild the optional M5 profile](optimizations/README.md) with a French–English token ranking, up to six draft tokens and partial expert selection.
 
 ## Quick start
 
@@ -94,6 +95,8 @@ Image input, hosted tools, parallel tool calls, live web search and stored conve
 ## Measure your Mac
 
 [Run the benchmark](docs/benchmark.md) to measure a warm conversation that reads a file and writes a Python answer. It counts CLI startup and tool time. Short replies, GPU load and prompt content can change throughput substantially.
+
+On a 32 GB M5 connected to power, the [v0.1.0 test](docs/benchmark.md#v010-on-apple-m5) reached a median **50.91 tokens/s** in read-only mode and **52.21 tokens/s** with workspace edits enabled. An earlier low-battery run measured 45.04 tokens/s. Each series used three warm turns.
 
 ## Why Litorne?
 

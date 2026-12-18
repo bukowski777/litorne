@@ -1,0 +1,2 @@
+# CPython 3.9+ on macOS arm64. Only the local tokenizer is used.
+tokenizers==0.22.2 --hash=sha256:1e418a55456beedca4621dbab65a318981467a2b188e982a23e117f115ce5001

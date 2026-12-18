@@ -1,0 +1,82 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+index 21d3123..5353d94 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+@@ -625,3 +625,4 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+         var nextBound = [Bool](repeating: false, count: numExperts)
+-        var scores = [Float](repeating: 0, count: numExperts)
++        // Litorne: reuses indices for partial verify-pass expert selection.
++        var selection = [Int](repeating: 0, count: numExperts)
+         // Layer 0 has no previous layer to guess from: it binds every
+@@ -654,4 +655,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+                 for r in 0..<t {
+-                    for e in 0..<numExperts { unsafe scores[e] = guessLogits[r * numExperts + e] }
+-                    for e in topIndices(scores, count: verifyBindTop) { nextBound[e] = true }
++                    // One row of the mapped t * numExperts result, after the router signalled.
++                    let row = unsafe UnsafeBufferPointer(start: guessLogits.advanced(by: r * numExperts),
++                                                         count: numExperts)
++                    Self.markTop(unsafe row.span, count: verifyBindTop, indices: &selection, marked: &nextBound)
+                 }
+@@ -2156 +2187,29 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
++    /// Partial selection for the verify pass. Only membership matters for pre-binding.
++    /// Equal scores keep the same lower-index preference as a stable descending sort.
++    @inline(__always)
++    static func markTop(_ scores: Span<Float>, count: Int, indices: inout [Int], marked: inout [Bool]) {
++        for i in 0..<scores.count { indices[i] = i }
++        var lower = 0
++        var upper = scores.count - 1
++        while lower < upper {
++            indices.swapAt((lower + upper) >> 1, upper)
++            let pivot = indices[upper]
++            let threshold = scores[pivot]
++            var position = lower
++            for i in lower..<upper {
++                let item = indices[i]
++                let value = scores[item]
++                if value > threshold || (value == threshold && item < pivot) {
++                    indices.swapAt(i, position)
++                    position += 1
++                }
++            }
++            indices.swapAt(position, upper)
++            if position == count - 1 { break }
++            if position < count - 1 { lower = position + 1 }
++            else { upper = position - 1 }
++        }
++        for i in 0..<count { marked[indices[i]] = true }
++    }
++
+     /// Indices of the `count` largest values, largest first.
+diff --git a/Tests/ANEFieldfareHotpathTests/VerifyExpertSelectionTests.swift b/Tests/ANEFieldfareHotpathTests/VerifyExpertSelectionTests.swift
+new file mode 100644
+index 0000000..28860eb
+--- /dev/null
++++ b/Tests/ANEFieldfareHotpathTests/VerifyExpertSelectionTests.swift
+@@ -0,0 +1,27 @@
++import XCTest
++@testable import ANEFieldfareHotpath
++
++// Litorne: verifies the optimized verify-pass expert selection.
++final class VerifyExpertSelectionTests: XCTestCase {
++    func testMarkTopMatchesStableDescendingSelection() {
++        let cases: [(scores: [Float], count: Int, expected: Set<Int>)] = [
++            ([4, 1, 3, 2], 1, [0]),
++            ([4, 1, 3, 2], 4, [0, 1, 2, 3]),
++            ([2, 2, 2, 1], 2, [0, 1]),
++            ([1, 5, 3, 5, 2], 3, [1, 2, 3]),
++            ([5, 1, 5, 4, 5], 2, [0, 2]),
++        ]
++
++        for testCase in cases {
++            var indices = [Int](repeating: 0, count: testCase.scores.count)
++            var marked = [Bool](repeating: false, count: testCase.scores.count)
++            testCase.scores.withUnsafeBufferPointer { scores in
++                RealForwardRunner.markTop(unsafe scores.span, count: testCase.count,
++                                          indices: &indices, marked: &marked)
++            }
++            let selected = Set(marked.indices.filter { marked[$0] })
++            XCTAssertEqual(selected, testCase.expected,
++                           "scores=\(testCase.scores), count=\(testCase.count)")
++        }
++    }
++}

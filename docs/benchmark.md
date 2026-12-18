@@ -29,21 +29,35 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
-## Comparing permissions · 18 December 2026
+## v0.1.0 on Apple M5
+
+On 18 December 2026 we built the [optional Fieldfare profile](../optimizations/README.md) from the pinned sources. The 65,536 token IDs and all 21 runtime resource files matched the locally tuned installation byte for byte. The executable was built locally with Swift 6.4.4. The loaded weights were unchanged.
+
+The test Mac had an Apple M5, 32 GB of unified memory, macOS 27.3 and Codex CLI 0.178.0. We used Gemma 4 26B-A4B IT in 4 bits, Metal, DFlash, temperature zero and a 32,768-token context. To leave an existing session running, only the loopback ports were changed in the test copy, from 18086/18087 to 18096/18097. The workload and threshold are unchanged.
+
+| Power and permissions | Turn 1 | Turn 2 | Turn 3 | Median tokens/s | Server startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low battery, read-only | 61.99 | 45.04 | 31.22 | 45.04 | 3.61 s |
+| AC power, read-only | 50.91 | 53.35 | 50.05 | **50.91** | 3.54 s |
+| AC power, `--workspace-write` | 60.48 | 52.21 | 51.81 | **52.21** | 3.87 s |
+
+The first series missed the target as the battery dropped from 6% to 3%. After connecting a 100 W charger, both profiles passed. Power, GPU load and output lengths varied. These observations cannot isolate the effect of any single change or establish a minimum speed. The write-enabled series still asked for a read only. A separate cold Codex turn copied a random value into a file and verified it on disk in 11.82 seconds.
+
+## Earlier permission comparison · 18 December 2026
 
 Apple M5 with 32 GB unified memory, macOS 27.3, Metal, Gemma 4 26B-A4B IT in 4 bits, Codex CLI 0.178.0, temperature zero, 32,768-token context. The Mac ran on battery with Edge open. We used ports 18096 and 18097 to keep another local session intact.
 
 | Client profile | Turn 1 | Turn 2 | Turn 3 | Median tokens/s | Server startup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Previous release](https://github.com/bukowski777/litorne/commit/a7de8f7e18491cfe7e41dab28818cc771cf6f1f5), read-only | 46.10 | 48.73 | 45.57 | 46.10 | 4.23 s |
-| Current read-only default | 51.50 | 51.13 | 49.22 | **51.13** | 3.64 s |
-| Current `--workspace-write` | 51.08 | 50.65 | 51.18 | **51.08** | 3.55 s |
+| [a7de8f7](https://github.com/bukowski777/litorne/commit/a7de8f7e18491cfe7e41dab28818cc771cf6f1f5), read-only | 46.10 | 48.73 | 45.57 | 46.10 | 4.23 s |
+| [82c4ed4](https://github.com/bukowski777/litorne/commit/82c4ed404c89cb5175fe75f2733b3bf5d1d865f3), read-only | 51.50 | 51.13 | 49.22 | **51.13** | 3.64 s |
+| `82c4ed4`, `--workspace-write` | 51.08 | 50.65 | 51.18 | **51.08** | 3.55 s |
 
-Both current profiles met the median target on this workload. One read-only turn fell below 50 tokens/s. Three turns per profile cannot establish a minimum speed, a speedup from the change or the time needed to edit a particular project.
+Both profiles at `82c4ed4` met the median target on this workload. One read-only turn fell below 50 tokens/s. Three turns per profile cannot establish a minimum speed, a speedup from the change or the time needed to edit a particular project.
 
 ## Earlier AC power run · 18 December 2026
 
-The following measurements cover the initial release (`a7de8f7`) on the same Mac with Edge closed and the second session idle.
+The following measurements cover the initial commit (`a7de8f7`) on the same Mac with Edge closed and the second session idle.
 
 | Warm turn | Output tokens | Wall time | Tokens/s |
 | --- | ---: | ---: | ---: |
@@ -53,7 +67,7 @@ The following measurements cover the initial release (`a7de8f7`) on the same Mac
 
 The median was **63.89 tokens/s** across three warm turns. Starting the server took another 3.87 seconds. The other Fieldfare process used 0.01 seconds of CPU time during this series.
 
-The external Fieldfare build used local changes to the draft vocabulary and expert selection, with up to six draft tokens per step. Those changes and weights are not included in Litorne. A stock engine can produce different timings and text.
+The external Fieldfare build used local changes to the draft vocabulary and expert selection, with up to six draft tokens per step. The [v0.1.0 build recipe](../optimizations/README.md) now reproduces these changes. Weights remain separate. A stock engine can produce different timings and text.
 
 ### How much did the earlier results vary?
 

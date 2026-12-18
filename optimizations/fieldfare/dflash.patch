@@ -1,0 +1,20 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+index ac44368..e5db8a6 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+@@ -35,3 +35,4 @@ public final class DFlashDrafter {
+     let hotVocabulary: HotVocabulary?
+-    static let hotVocabularyCount = 16 * 1024
++    // Litorne: expands the hot vocabulary used by the local optimized profile.
++    static let hotVocabularyCount = 32 * 1024
+     /// Rows one projection dispatch takes; longer context updates loop.
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+index eda8f5f..4c58789 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+@@ -64,3 +64,4 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
+         self.verified = verified
+-        policy = SpeculationPolicy(maxBlock: min(maxBlock ?? drafter.config.blockSize,
++        // Litorne: caps the default block at one anchor plus six draft tokens.
++        policy = SpeculationPolicy(maxBlock: min(maxBlock ?? 7,
+                                                  drafter.config.blockSize,

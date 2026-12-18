@@ -15,6 +15,12 @@ Review `--backend` before use. The launcher script itself starts with your accou
 
 The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
 
+## Optional Fieldfare build
+
+The [M5 recipe](optimizations/README.md) runs Git, a local tokenizer and SwiftPM under your normal account before the engine sandbox applies. Use a trusted checkout, toolchain and package caches. Check the patches, dependency lock, weights and resource bundles before activating a build. The builder checks the vocabulary digest during preparation. The runtime pin covers only the executable.
+
+On 18 December 2026, an OSV check of the pinned Fieldfare dependencies flagged Swift Crypto 4.5.0 for [RSA key parsing](https://github.com/apple/swift-crypto/security/advisories/GHSA-8q93-f6xh-4f6f) and [VOPRF](https://github.com/apple/swift-crypto/security/advisories/GHSA-jwv7-rv4f-rff2), and SwiftNIO 2.99.0 for [WebSocket decoding](https://github.com/apple/swift-nio/security/advisories/GHSA-qcc5-f287-vgmq). The affected code is in `CryptoExtras` and `NIOWebSocket`. Neither product appeared in the release build outputs or server symbols on the test Mac. Recheck the dependency graph before changing products, platforms or build options. This check covers the tested server only.
+
 ## Opting into edits
 
 Launch from a dedicated project directory. With `--workspace-write`, commands can create, overwrite and delete ordinary project files. Use version control or a backup. Review changes, including untracked files and any code or scripts that might run later. Quitting the client discards its permission settings. File changes persist.

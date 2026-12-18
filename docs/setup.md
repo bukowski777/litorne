@@ -12,6 +12,8 @@ Litorne connects to an existing **ANE Fieldfare** build. Review the [upstream so
 
 Follow the [Fieldfare setup instructions](https://github.com/zw5/ane-fieldfare#quick-start) to build the server and prepare the weights. Complete the first DFlash conversion with the upstream tooling before launching Litorne. The example expects an existing `fieldfare-dflash-int4.bin` and gives the engine read-only access to the checkpoint directory.
 
+To reproduce the benchmark configuration, [build the optional M5 profile](../optimizations/README.md) before linking the server. Use the resulting `server` path in the block below and keep `model` and `drafter` pointed at your original checkpoints. The standard build needs no extra Python packages.
+
 ## Link your installation
 
 Run these commands from the Litorne checkout. Replace the first line with the absolute path of your trusted Fieldfare checkout. The paths below match the upstream directory layout. Keep the executable alongside its resource bundles.

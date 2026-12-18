@@ -10,6 +10,7 @@ Utilisez Gemma 4 dans Codex CLI pour lire un projet ou autoriser les modificatio
 <p align="center">
   <a href="README.md" lang="en">English</a> ·
   <a href="docs/setup.md">Installation du moteur</a> ·
+  <a href="optimizations/README.md">Profil M5</a> ·
   <a href="docs/api.md">API</a> ·
   <a href="SECURITY.md">Sécurité</a> ·
   <a href="CONTRIBUTING.md">Contribuer</a>
@@ -20,6 +21,8 @@ Utilisez Gemma 4 dans Codex CLI pour lire un projet ou autoriser les modificatio
 [Fieldfare](https://github.com/zw5/ane-fieldfare) exécute Gemma sur Apple Silicon. Litorne traduit les requêtes Responses de Codex CLI au format Chat Completions de Fieldfare, puis renvoie le texte et les appels d’outils au fil de la génération. La passerelle Rust vérifie les appels. Codex garde la main sur les autorisations et l’exécution des commandes.
 
 Le profil de référence utilise Gemma 4 26B-A4B Instruct en 4 bits, Metal et DFlash. L’intégration est expérimentale. Le moteur, les poids et Codex CLI s’installent séparément.
+
+Vous pouvez conserver votre moteur compatible ou [reconstruire le profil M5](optimizations/README.md). Il combine un classement français–anglais des tokens, jusqu’à six propositions par étape DFlash et une présélection partielle des experts. Cette option ne modifie ni les poids ni les permissions de Codex.
 
 ## Démarrage
 
@@ -73,6 +76,8 @@ Avec un moteur déjà lancé par `--serve`, ajoutez l’option à `--connect` po
 Litorne accepte le texte, les flux SSE, les réponses JSON et un appel d’outil par tour. L’historique complet est transmis à chaque requête. Le Web, les images, les appels parallèles et les conversations stockées ne sont pas pris en charge.
 
 Le [banc d’essai](docs/benchmark.md) chronomètre trois réponses de programmation avec lecture d’un fichier. Les résultats incluent le temps de démarrage du client et le passage par l’outil. Le débit dépend du moteur installé, du texte généré et des autres applications actives.
+
+Sur un M5 de 32 Go branché au secteur, les [mesures de la v0.1.0](docs/benchmark.md#v010-on-apple-m5) donnent une médiane de **50,91 tok/s** en lecture seule et de **52,21 tok/s** avec l’écriture autorisée. Une série précédente à batterie faible a donné 45,04 tok/s en lecture seule.
 
 ## Origine et licence
 

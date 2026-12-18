@@ -5,3 +5,9 @@ Litorne is an independent Responses API bridge for Fieldfare.
 The Fieldfare inference engine, Gemma model weights, DFlash checkpoint
 and Codex CLI are installed separately. Their project names identify
 compatible software. See UPSTREAM.md for provenance and credits.
+
+The optional patches modify ANE Fieldfare by zw5, including code adapted
+from Turbo Fieldfare by drumih and contributors, under Apache 2.0.
+See optimizations/fieldfare/THIRD_PARTY_NOTICES.md for upstream notices.
+The locally generated vocabulary ranking derives in part from UD
+French-GSD by Universal Dependencies contributors, under CC BY-SA 4.0.

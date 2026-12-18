@@ -12,6 +12,8 @@ __pycache__/
 *.zip
 *.bundle/
 *.patch
+!optimizations/fieldfare/dflash.patch
+!optimizations/fieldfare/expert-selection.patch
 .waylog/
 .codex/
 *.pem

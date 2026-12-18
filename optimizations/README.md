@@ -1,0 +1,66 @@
+# Rebuild the M5 profile
+
+[← Litorne](../README.md) · [Fieldfare setup](../docs/setup.md) · [Measurements](../docs/benchmark.md) · [Credits and licenses](../UPSTREAM.md)
+
+This optional build reproduces the Metal and DFlash settings used for the Litorne benchmark. It creates a separate Fieldfare checkout and server. Your existing engine, weights, Codex settings and permissions stay in place. The normal Litorne launcher never runs this build.
+
+| Change | Effect |
+| --- | --- |
+| [Bilingual ranking](build.py) | Keep the first 16,384 upstream token IDs. Count tokens in 14,450 French-GSD training sentences, breaking ties by first occurrence. Remove duplicates and fill the remaining slots from the original ranking to reach 65,536 IDs. |
+| [DFlash](fieldfare/dflash.patch) | Start with 32,768 candidates. The default block has at most one anchor plus six proposed tokens. The scheduler can shorten it or skip drafting. The target model still verifies proposals. |
+| [Expert selection](fieldfare/expert-selection.patch) | Reuse an index buffer and select the top candidates without sorting every score. This affects which experts the GPU prepares in advance, leaving the model’s routing decision intact. Equal scores prefer the lower index. |
+
+## Build in a fresh directory
+
+Use an Apple Silicon Mac with macOS 26 or newer, Git, a Swift 6.2 or newer toolchain and native arm64 CPython 3.9+ with venv and pip. The reference build used Swift 6.4.4. Prepare the [Gemma and DFlash checkpoints](../docs/setup.md#what-you-need) first. Use the existing `tokenizer/tokenizer.json` inside the pinned 4-bit Gemma checkpoint. No weights are downloaded by this recipe.
+
+Review the two patches and [build script](build.py) before running them. Run the block from the Litorne checkout in a normal terminal. Set `model` to your converted Gemma directory. Pick a **new** path for `work` and keep it outside your projects.
+
+```sh
+model="/absolute/path/to/gemma4.gturbo"
+work="$HOME/.local/share/litorne-m5-0.1.0"
+(
+  set -eu
+  umask 077
+  test -f "$model/tokenizer/tokenizer.json"
+  mkdir -p "$HOME/.local/share"
+  mkdir "$work"
+  git init -q "$work/fieldfare"
+  git -C "$work/fieldfare" fetch --no-tags --depth=1 \
+    https://github.com/zw5/ane-fieldfare.git c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82
+  curl -q -fsSL --proto '=https' \
+    https://raw.githubusercontent.com/UniversalDependencies/UD_French-GSD/7110d4660ba088b630eb5928a6a1d35523898e05/fr_gsd-ud-train.conllu \
+    -o "$work/fr_gsd-ud-train.conllu"
+  python3 -m venv "$work/venv"
+  "$work/venv/bin/python" -I -m pip install --only-binary=:all: --no-deps \
+    --require-hashes -r optimizations/requirements.txt
+  "$work/venv/bin/python" -I optimizations/build.py \
+    --source "$work/fieldfare" --tokenizer "$model/tokenizer/tokenizer.json" \
+    --corpus "$work/fr_gsd-ud-train.conllu" --output "$work/optimized"
+)
+```
+
+An existing local Git checkout containing [the exact commit](https://github.com/zw5/ane-fieldfare/commit/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82) can replace the two Git commands. Pass its path as `--source`. The builder reads the commit, ignoring working-tree edits. It rejects an existing output directory. If a build stops, inspect its partial output and choose a new directory for the next build.
+
+The [pinned wheel](requirements.txt) supplies the local Hugging Face tokenizer. Hub features are unused. SwiftPM can fetch the dependencies pinned in Fieldfare’s `Package.resolved`. These preparation steps run with your normal account permissions. Review [security boundaries and dependency advisories](../SECURITY.md) before building.
+
+## Verify and use
+
+The builder checks SHA-256 for the corpus, tokenizer, upstream vocabulary, dependency lock, generated vocabulary and packaged copy. The expected **ranking** digest is `9e356751a8e9a808a5efa3e9258384b084dfcabf73e55250da53bd9e444a5ea3`. Server binaries can differ between machines. Review your build and pin your own executable.
+
+Run the optional Swift tests with full Xcode selected. They use a separate build directory.
+
+```sh
+swift test --package-path "$work/optimized" --scratch-path "$work/validation" \
+  -c release --force-resolved-versions --filter 'VerifyExpertSelectionTests|SpeculationPolicyTests|ServerIntegrationTests'
+```
+
+In [Link your installation](../docs/setup.md#link-your-installation), keep the original model and drafter paths. Replace just the `server` assignment before running the setup block.
+
+```sh
+server="$work/optimized/.build/swift-hotpath/release/ANEFieldfareServer"
+```
+
+Keep the Swift bundles next to the executable. Verify with `./examples/fieldfare --check`, then [measure both client profiles](../docs/benchmark.md). The runtime remains read-only by default. Throughput depends on workload, available GPU time and power conditions.
+
+The Swift patches adapt ANE Fieldfare under [Apache 2.0](../LICENSE). The generated ranking incorporates [UD French-GSD](https://github.com/UniversalDependencies/UD_French-GSD/tree/7110d4660ba088b630eb5928a6a1d35523898e05) by Universal Dependencies contributors. Preserve attribution and [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) when sharing the derived ranking. The corpus and ranking are generated or obtained locally.
