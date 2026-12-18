@@ -4,61 +4,46 @@
 
 <h1 align="center">Litorne</h1>
 
-<p align="center"><strong>A lightweight bridge for local AI on Mac.</strong><br>
-Run Gemma 4 in Codex CLI. Read a project or opt into local edits.</p>
+<p align="center"><strong>Run Gemma 4 locally in Codex CLI on Apple Silicon.</strong></p>
 
 <p align="center">
+  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.1.0">v0.1.0</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/setup.md">Fieldfare setup</a> ·
-  <a href="optimizations/README.md">M5 profile</a> ·
-  <a href="docs/api.md">API</a> ·
+  <a href="#project-edits">Project edits</a> ·
+  <a href="optimizations/README.md">M5 optimizations</a> ·
   <a href="SECURITY.md">Security</a> ·
-  <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="README.fr.md" lang="fr">Français</a>
 </p>
 
 ---
 
-[Fieldfare](https://github.com/zw5/ane-fieldfare) runs Gemma on Apple Silicon. Codex CLI speaks the Responses API. Litorne translates between the two on your Mac, including streamed text and tool requests. The Rust bridge validates tool calls. Codex decides which commands can run and returns the results.
+Litorne connects Codex CLI to [Fieldfare](https://github.com/zw5/ane-fieldfare) on your Mac. The Rust bridge translates Responses API requests into Chat Completions, streams replies and validates tool calls. Codex controls which commands run.
 
-```text
-Codex CLI  ── /v1/responses ──▶  Litorne  ── /v1/chat/completions ──▶  Fieldfare
-                                 :18087                               :18086
-```
+| Option | How it works |
+| --- | --- |
+| **Project edits** | Start read-only or add `--workspace-write` to let Codex create, edit and delete ordinary files in the current project for one session. |
+| **M5 optimizations** | [Build a separate Fieldfare server](optimizations/README.md). DFlash starts with 32,768 candidates ranked for English and French and proposes up to six tokens per step. The server selects experts to prepare on the GPU without sorting every score. |
 
-**Experimental · macOS · Apple Silicon**
-
-The reference setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. The server, weights and Codex CLI are separate installations. Use a compatible Fieldfare build or [rebuild the optional M5 profile](optimizations/README.md) with a French–English token ranking, up to six draft tokens and partial expert selection.
+The options are independent. The M5 profile leaves model weights and Codex permissions unchanged.
 
 ## Quick start
 
-### 1. Build the bridge
-
-Use a current stable Rust toolchain with the 2024 edition. The project was tested with Rust 1.93.0, Python 3.9 and Codex CLI 0.178.0. The first Cargo build downloads the locked dependencies.
+This experimental setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. Install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support.
 
 ```sh
 git clone https://github.com/bukowski777/litorne.git
 cd litorne
 cargo build --release --locked
-cargo test --release --locked
-/usr/bin/python3 -I tests/profile.py
-/usr/bin/python3 -I tests/backend.py
 ```
 
-**Try the protocol without a model.** With both ports free, run `/usr/bin/python3 -I tests/protocol.py`. It starts a mock Fieldfare endpoint and exercises the real Rust bridge, including streaming, authentication and rejected tool calls.
-
-### 2. Connect Fieldfare
-
-Follow the [one-time setup](docs/setup.md) to link your own trusted Fieldfare build and converted checkpoints. Review the backend launcher before running it. It verifies the pinned executable, then starts the server inside the macOS sandbox.
+Review the backend launcher and [link your engine and checkpoints](docs/setup.md#link-your-installation). Then verify the executable and try a prompt.
 
 ```sh
 ./examples/fieldfare --check
 ./launch.py --backend ./examples/fieldfare 'What model are you and where do you run?'
 ```
 
-### 3. Work in a project
-
-Start Codex from a directory you are comfortable letting the model read. The launcher creates a temporary Codex profile and two short-lived service keys. Quitting the client stops the services it started.
+For a **read-only** session, start from the Litorne checkout.
 
 ```sh
 litorne="$PWD"
@@ -66,37 +51,35 @@ cd /path/to/your/project
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
 
-The default session is **read-only**. Try asking *“Read README.md and tell me how to run the tests.”*
+## Project edits
 
-### 4. Allow edits for one session
-
-Quit the previous session and run this command from the project directory.
+Quit the read-only session. From the same project directory, enable writes for this client.
 
 ```sh
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
 ```
 
-Codex can now create, edit and delete ordinary files in that directory and its subdirectories. Start with a clean working tree or a disposable copy. Review the diff before committing. Tool networking stays off. Omit the flag next time to return to read-only access. See [permissions and verification](docs/setup.md#choose-what-codex-can-change).
+Try asking *“Add a test for this function, run it and show me the diff.”* Review the files with `git status` and `git diff`. Omit the flag next time to return to read-only mode. Changes on disk persist.
 
 > [!IMPORTANT]
-> Read-only access can still expose confidential files. Start with a clean project directory. Keep both services bound to loopback. Review the [sandbox boundaries](SECURITY.md) before using your own data.
+> Back up your project first. Tool commands have no network access in either mode. The [sandbox](SECURITY.md) blocks common secret paths such as `.env` and `.ssh`, but readable files can still contain secrets. Keep both services on loopback.
 
-## What works
-
-| Capability | Scope |
-| --- | --- |
-| Responses | Streaming SSE or a single JSON response, text input and output |
-| Tool calls | One declared function or custom tool per turn, with results carried in the next request |
-| Codex CLI | Interactive sessions, one-shot prompts and JSONL output. Read-only by default, project edits by opt-in |
-| Local inference | One generation at a time, 32,768-token reference context, temperature zero |
-
-Image input, hosted tools, parallel tool calls, live web search and stored conversations are outside the current scope. See the [request contract](docs/api.md) for supported fields, errors and examples.
+Using a shared server? Pass `--connect --workspace-write` to the client that needs edits. See [permissions and tests](docs/setup.md#choose-what-codex-can-change).
 
 ## Measure your Mac
 
-[Run the benchmark](docs/benchmark.md) to measure a warm conversation that reads a file and writes a Python answer. It counts CLI startup and tool time. Short replies, GPU load and prompt content can change throughput substantially.
+We tested [v0.1.0](https://github.com/bukowski777/litorne/releases/tag/v0.1.0) on a 32 GB M5 with the optional optimizations. Each median covers three warm turns including CLI startup, a file read and a Python answer.
 
-On a 32 GB M5 connected to power, the [v0.1.0 test](docs/benchmark.md#v010-on-apple-m5) reached a median **50.91 tokens/s** in read-only mode and **52.21 tokens/s** with workspace edits enabled. An earlier low-battery run measured 45.04 tokens/s. Each series used three warm turns.
+| Codex session | On AC power | On low battery |
+| --- | ---: | ---: |
+| Read-only | **50.91 tok/s** | 45.04 tok/s |
+| `--workspace-write` | **52.21 tok/s** | Not tested |
+
+Both modes ran the same read task. A separate test verified a file copy on disk. [See all results and run the benchmark](docs/benchmark.md).
+
+## API and development
+
+The [local API](docs/api.md) supports text, SSE streaming, JSON replies and one tool call at a time. The reference context is 32,768 tokens. See [Contributing](CONTRIBUTING.md) to test the bridge without model weights.
 
 ## Why Litorne?
 
