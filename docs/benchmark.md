@@ -33,6 +33,19 @@ The metric divides the output tokens reported by Codex by wall time, including c
 
 On 20 December 2026 we tested two isolated release builds on a 32 GB M5 with macOS 27.3, Swift 6.4.4, Rust 1.93.0 and Codex CLI 0.179.0. Both used the same 4-bit Gemma 4 26B-A4B IT, DFlash, Metal and 32,768-token window. The test build reused the verified bilingual ranking from the existing installation. The v0.1.0 engine digest starts with `a3ceb342`, the local candidate with `19b516f4`. Other applications were active. The battery was discharging and the power source changed during testing. The historical AC results below are a separate experiment.
 
+### Quick read-only check on AC power
+
+On 20 December 2026 we ran the [Codex benchmark](../tests/benchmark.py) on AC power, starting a fresh server and excluding one warm-up per attempt. The v0.1.0 series ran first. The client had to read the input file successfully and return the expected Python markers before a turn could count.
+
+| Build | Individual tok/s | Median tok/s | Outcome |
+| --- | --- | ---: | --- |
+| v0.1.0 | 53.38, 52.40, 49.26 | 52.40 | 2 of 3 turns reached 50 tok/s |
+| v0.2.0 experimental | No valid turn | — | Both attempts stopped at the first timed turn |
+
+The v0.1.0 wall times were 28.66, 29.98 and 32.28 seconds (p75 31.13 s). The local reporting wrapper mixed progress messages into its summary, so we recalculated the median from all three saved turn records. Both v0.2.0 attempts failed the benchmark’s file-read or response check. On retry Codex completed the turn without executing a command, and all three Python markers were absent. This blocks a throughput comparison and leaves the 50 tok/s target unverified for the candidate.
+
+Power samples confirmed AC throughout. In the ten seconds before each launch, median CPU idle was 74%, 75% and 72%, and median GPU utilization was 32%, 33% and 39%, respectively. None met the idle criteria of ≥80% CPU idle and ≤15% GPU utilization. This quick check covered read-only use with background load. It did not retest the write-enabled profile.
+
 ### Context and output checks
 
 Run [the prefill test](../tests/prefill.py) with the [rebuilt engine](../optimizations/README.md#verify-and-use). A warm-up precedes the synthetic token arrays. The old server failed with HTTP 500 on the first 4,097-token prompt. The candidate matched both shorter reference output digests and returned eight tokens in every case below. These are individual prefill times, excluding decode.
