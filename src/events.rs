@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 
 const CALL_LINE: &str = "\n<tool_call>";
+const MISSING_DELIMITER: &str = "<tool_call{";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
 
 #[derive(Clone, Copy)]
@@ -104,7 +105,11 @@ impl Events {
         }
         if !self.started {
             let beginning = self.text.trim_start();
-            if self.tools.active() && (OPEN.starts_with(beginning) || beginning.starts_with(OPEN)) {
+            if self.tools.active()
+                && (OPEN.starts_with(beginning)
+                    || beginning.starts_with(OPEN)
+                    || beginning.starts_with(MISSING_DELIMITER))
+            {
                 if self.text.len() > 131_072 {
                     return Err("Tool call too large");
                 }
@@ -172,6 +177,14 @@ impl Events {
 
     pub fn pending_call(&self) -> Check<Option<Call>> {
         let pending = &self.text[self.sent..];
+        // Gemma sometimes omits the opening '>'. Validate the intended JSON
+        // only for comparison with a separate, strictly formatted generation.
+        if !self.started
+            && self.tools.active()
+            && let Some(rest) = pending.trim_start().strip_prefix(MISSING_DELIMITER)
+        {
+            return self.tools.parse(&format!("{OPEN}{{{rest}")).map(Some);
+        }
         if !self.started || !self.tools.active() || !pending.starts_with(CALL_LINE) {
             return Ok(None);
         }
@@ -359,6 +372,9 @@ impl Events {
         let item = if self.started {
             self.flush_to(self.text.len()).await?;
             self.end_text(status).await?
+        } else if !incomplete && let Some((call, _)) = self.verified.take() {
+            // A standalone retry has no introductory message at index zero.
+            self.tool(call, 0).await?
         } else {
             if incomplete || !self.tools.active() || self.text.trim().is_empty() {
                 return Err("Empty response or unfinished tool call");

@@ -101,10 +101,12 @@ def session_catalog(home, workspace_write):
         catalog["models"][0]["base_instructions"] += (
             "\nThis session allows workspace-write for ordinary project files only. "
             "Use the declared tools to make requested edits, then verify the result. "
-            "Do not touch protected paths or use the network. "
-            "For exec_command, copy this exact format, changing only the command:\n"
-            '<tool_call>{"name":"exec_command","arguments":{"cmd":"pwd"}}</tool_call>'
+            "Do not touch protected paths or use the network."
         )
+    catalog["models"][0]["base_instructions"] += (
+        "\nFor exec_command, copy this exact format, changing only the command:\n"
+        '<tool_call>{"name":"exec_command","arguments":{"cmd":"pwd"}}</tool_call>'
+    )
     path = home / "gemma4.json"
     path.write_text(json.dumps(catalog), encoding="utf-8")
     return path

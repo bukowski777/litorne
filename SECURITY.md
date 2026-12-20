@@ -38,7 +38,7 @@ Both profiles keep the system temporary roots read-only outside the workspace. T
 
 - The CLI process retains its normal operating-system rights. Its command sandbox permits some system and temporary paths. Read-only access is sufficient to disclose data. The profile denies common workspace paths such as `.env`, `.ssh`, `.aws` and `.codex`, but cannot recognize every secret.
 - Prompt injection is possible through project files, instructions and tool output. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
-- When prose precedes a proposed call, [format confirmation](docs/api.md#when-a-model-writes-an-introduction-before-a-tool-call) is another generation from the same model. It cannot grant permissions or substitute for human review.
+- When prose precedes a proposed call or a standalone block [lacks its opening delimiter](docs/api.md#missing-opening-delimiter), [format confirmation](docs/api.md#when-a-model-writes-an-introduction-before-a-tool-call) is another generation from the same model. It cannot grant permissions or substitute for human review.
 - A malicious process under the same account could read process state or modify local files. The digest covers the server executable only. Use a separate macOS account when stronger isolation is needed.
 - Apple has deprecated `sandbox-exec`. Check the profiles on your macOS release. Keep the launcher’s failure behavior intact if a sandbox is unavailable.
 - The model’s answer about its hardware reflects the session instructions. Check the actual processes, files and sockets for an independent observation.

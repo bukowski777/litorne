@@ -53,7 +53,9 @@ class Profile(unittest.TestCase):
         write = self.instructions("Apple M5", write=True)
         self.assertIn("workspace-write", write)
         self.assertIn("Apple M5", write)
-        self.assertIn('<tool_call>{"name":"exec_command"', write)
+        example = '<tool_call>{"name":"exec_command","arguments":{"cmd":"pwd"}}</tool_call>'
+        for instructions in (read, write):
+            self.assertEqual(instructions.count(example), 1)
         self.assertNotIn("workspace-write", read)
         self.assertEqual(self.instructions("Apple M5"), read)
         self.assertEqual(json.loads((ROOT / "gemma4.json").read_text()), initial)

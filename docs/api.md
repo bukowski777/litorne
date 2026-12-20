@@ -76,4 +76,8 @@ The usual path is one standalone call. In automatic mode, a complete trailing ca
 
 On confirmation, the response contains the introductory message at output index 0 and the call at index 1. Clients should examine the entire output list. Both generations share the output budget. Usage totals include both generations and `timings.model_requests` is 2. A confirmation can add latency. Litorne never schedules background work after the turn ends.
 
+### Missing opening delimiter
+
+Gemma can emit a standalone block starting with `<tool_call{` instead of `<tool_call>{`. The bridge holds that candidate back, checks its JSON, closing tag, declared tool and permissions, then requests one independent confirmation from the original history. Only a correctly formatted standalone call matching the validated candidate can reach the client. A second malformed block or different arguments fail the response. The confirmed call appears once at index 0. Both generations share the same token budget and count toward usage. With `tool_choice: "none"`, the text stays literal.
+
 The schema subset covers properties, required fields, additional properties, types, enums, constants, numeric bounds and lengths. References and schema composition are unsupported. Custom grammars remain the caller's responsibility. The [HTTP tests](../tests/protocol.py) demonstrate a full call and result exchange, invalid arguments and interrupted streams.

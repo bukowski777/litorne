@@ -281,6 +281,64 @@ class TestBridge(LocalBridge):
         self.assertEqual(message["content"][0]["text"], streamed)
         self.assertEqual(events[-1]["response"]["output"], [message])
 
+    def test_missing_opening_delimiter_needs_a_matching_standalone_call(self):
+        broken = CALL.replace(">{", "{", 1)
+        self.mock.replies = [broken, CALL]
+        events = self.events(tools=[TOOL], max_output_tokens=20)
+        self.assertEqual(len(self.mock.received), 2)
+        confirmation = self.mock.received[1][2]
+        self.assertFalse(any(broken in m["content"] for m in confirmation["messages"]))
+        self.assertEqual(confirmation["messages"][1:], self.mock.received[0][2]["messages"][1:])
+        self.assertEqual(confirmation["max_tokens"], 16)
+        self.assertFalse(any("output_text" in e["type"] for e in events))
+        result = events[-1]["response"]
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["timings"]["model_requests"], 2)
+        self.assertEqual(result["usage"]["output_tokens"], 8)
+        self.assertEqual(len(result["output"]), 1)
+        call = result["output"][0]
+        self.assertEqual((call["type"], call["name"]), ("function_call", "lookup"))
+        self.assertEqual(json.loads(call["arguments"]), {"n": 3})
+        done = [e for e in events if e["type"] == "response.output_item.done"]
+        self.assertEqual([e["output_index"] for e in done], [0])
+
+    def test_bad_opening_never_bypasses_validation_or_confirmation(self):
+        broken = CALL.replace(">{", "{", 1)
+        for first, retry, count in [
+                (broken, broken, 2), (broken, CALL.replace("3", "4"), 2),
+                (broken, MIXED, 2), (broken, "No call", 2),
+                (broken + CALL, CALL, 1), (broken[:-1], CALL, 1),
+                (broken.replace("lookup", "unknown"), CALL, 1)]:
+            with self.subTest(first=first, retry=retry):
+                self.mock.received = []
+                self.mock.replies = [first, retry]
+                events = self.events(tools=[TOOL])
+                self.assertEqual(events[-1]["type"], "response.failed")
+                self.assertFalse(any("function_call" in e["type"] or "output_text" in e["type"]
+                                     for e in events))
+                self.assertEqual(len(self.mock.received), count)
+        for message, choice in [(broken, "none"), ("Example: " + broken, "auto"),
+                                ("```\n" + broken + "\n```", "auto")]:
+            self.mock.received = []
+            self.mock.replies = [message, CALL]
+            result = self.response(tools=[TOOL], tool_choice=choice)
+            self.assertEqual(result["output"][0]["content"][0]["text"], message)
+            self.assertEqual(len(self.mock.received), 1)
+
+    def test_missing_delimiter_exec_command_still_denies_permission_overrides(self):
+        tool = {"type": "function", "name": "exec_command", "parameters": {"type": "object"}}
+        call = '<tool_call>{"name":"exec_command","arguments":{"cmd":"cat question.txt"}}</tool_call>'
+        broken = call.replace(">{", "{", 1)
+        self.mock.replies = [broken, call]
+        result = self.response(tools=[tool], tool_choice="required")
+        self.assertEqual(len(self.mock.received), 2)
+        self.assertEqual(json.loads(result["output"][0]["arguments"]), {"cmd": "cat question.txt"})
+
+        self.mock.received = []
+        self.mock.replies = [broken.replace('"cmd":', '"sandbox_permissions":"require_escalated","cmd":'), call]
+        self.assertEqual(request(body(tools=[tool]))[0], 502)
+        self.assertEqual(len(self.mock.received), 1)
+
     def test_custom(self):
         self.mock.reply = '<tool_call>{"name":"format","input":"a\\nb"}</tool_call>'
         r = self.response(tools=[{"type": "custom", "name": "format"}])

@@ -40,11 +40,14 @@ On 20 December 2026 we ran the [Codex benchmark](../tests/benchmark.py) on AC po
 | Build | Individual tok/s | Median tok/s | Outcome |
 | --- | --- | ---: | --- |
 | v0.1.0 | 53.38, 52.40, 49.26 | 52.40 | 2 of 3 turns reached 50 tok/s |
-| v0.2.0 experimental | No valid turn | — | Both attempts stopped at the first timed turn |
+| v0.2.0 before the tool fix | No valid turn | — | Both attempts stopped at the first timed turn |
+| v0.2.0 after the tool fix | 35.74, 36.31, 33.73 | 35.74 | 3 valid reads, 0 of 3 turns reached 50 tok/s |
 
 The v0.1.0 wall times were 28.66, 29.98 and 32.28 seconds (p75 31.13 s). The local reporting wrapper mixed progress messages into its summary, so we recalculated the median from all three saved turn records. Both v0.2.0 attempts failed the benchmark’s file-read or response check. On retry Codex completed the turn without executing a command, and all three Python markers were absent. This blocks a throughput comparison and leaves the 50 tok/s target unverified for the candidate.
 
-Power samples confirmed AC throughout. In the ten seconds before each launch, median CPU idle was 74%, 75% and 72%, and median GPU utilization was 32%, 33% and 39%, respectively. None met the idle criteria of ≥80% CPU idle and ≤15% GPU utilization. This quick check covered read-only use with background load. It did not retest the write-enabled profile.
+Power samples confirmed AC throughout. In the ten seconds before the original three launches, median CPU idle was 74%, 75% and 72%, and median GPU utilization was 32%, 33% and 39%, respectively. None met the idle criteria of ≥80% CPU idle and ≤15% GPU utilization. This quick check covered read-only use with background load. It did not retest the write-enabled profile.
+
+A separate reproduction showed a missing `>` in the opening tag of an otherwise complete `exec_command` request. After adding [strict confirmation](api.md#missing-opening-delimiter) and a read-only format example, the first engine start exited before readiness. We relaunched the same build and ran the unchanged benchmark on AC power. Median CPU idle was 77% and GPU utilization was 29% before that launch. The three timed turns completed the file read and returned the required Python markers in 46.89, 42.88 and 57.19 seconds (p75 52.04 s). The 50 tok/s threshold was missed. Background load varied, so the difference from v0.1.0 cannot be attributed to the fix alone.
 
 ### Context and output checks
 
