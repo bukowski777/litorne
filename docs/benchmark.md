@@ -29,6 +29,75 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## v0.2.0 experimental
+
+On 20 December 2026 we tested two isolated release builds on a 32 GB M5 with macOS 27.3, Swift 6.4.4, Rust 1.93.0 and Codex CLI 0.179.0. Both used the same 4-bit Gemma 4 26B-A4B IT, DFlash, Metal and 32,768-token window. The test build reused the verified bilingual ranking from the existing installation. The v0.1.0 engine digest starts with `a3ceb342`, the local candidate with `19b516f4`. Other applications were active. The battery was discharging and the power source changed during testing. The historical AC results below are a separate experiment.
+
+### Context and output checks
+
+Run [the prefill test](../tests/prefill.py) with the [rebuilt engine](../optimizations/README.md#verify-and-use). A warm-up precedes the synthetic token arrays. The old server failed with HTTP 500 on the first 4,097-token prompt. The candidate matched both shorter reference output digests and returned eight tokens in every case below. These are individual prefill times, excluding decode.
+
+| Input tokens | Reused tokens | v0.2.0 prefill |
+| ---: | ---: | ---: |
+| 4,095 | 0 | 9.53 s |
+| 4,096 | 0 | 9.05 s |
+| 4,097 | 0 | 10.07 s |
+| 8,192 | 0 | 17.34 s |
+| 8,192 | 8,180 | 0.40 s |
+| 8,192 | 7,936 | 1.56 s |
+| 8,192, same input replayed cold | 0 | 19.83 s |
+| 4,096, rewind outside retained history | 0 | 7.64 s |
+| 32,760 | 0 | 103.13 s |
+
+The 7,936-token reuse and its cold replay produced identical output digests. The upstream Swift tests also compared speculative token IDs with plain decoding on a controlled chat prompt. Neither check measures the model’s ability to retrieve information from a long document.
+
+### Reused prefix, five alternating pairs
+
+Each process ingested 4,096 synthetic IDs, then served one warm-up and one measured request with 3,840 shared tokens and a 256-token suffix. Each reply had eight output tokens. Use IDs `1000 + (i * 17 + 9) % 512` for zero-based positions. At position 3,840 add 128 for the warm-up and `128 * (pair + 1)` for the measured request (pairs 1–5). Use streaming `/v1/completions`, temperature zero and seed 42. Time from sending the request until the first nonempty text and the end of the stream. Each pair starts in the opposite order from the last. All ten measured output digests matched.
+
+| Metric | v0.1.0 | v0.2.0 |
+| --- | ---: | ---: |
+| Elapsed time in pair order, ms | 757 / 1,180 / 646 / 749 / 722 | 655 / 653 / 660 / 671 / 672 |
+| Median elapsed time | 749 ms | 660 ms |
+| p75 elapsed time | 757 ms | 671 ms |
+| Median first text | 641 ms | 568 ms |
+| p75 first text | 659 ms | 576 ms |
+| Median initial 4,096-token request | 10.05 s | 9.58 s |
+| Median peak RSS across process lifetimes | 317.59 MiB | 317.66 MiB |
+
+The candidate was faster in four of five pairs. The 11.8% reduction in median elapsed time cleared the 5% target for this case. First-text p75 improved by 12.6%. Variation in the reference timings, battery discharge and more than 21 GiB of system swap in use limit generalization. Percentiles use inclusive linear interpolation.
+
+### Memory and calibration
+
+The process RSS counter alone does not capture the Metal workload. On pairs 3–5 we also sampled the server's physical footprint using macOS `proc_pid_rusage` after the last reply. Its median dropped from 2,678 to 2,281 MiB. The median lifetime peak, including the cold prompt, changed only from 2,810 to 2,803 MiB. Neither peak metric demonstrated the alternative 256 MiB peak reduction target.
+
+For a 256-token suffix after 3,840 cached tokens, the scratch and feature buffers request 44.39 MiB instead of 627.69 MiB. The larger sliding draft history adds 63.50 MiB, leaving a **519.80 MiB reduction in requested capacity** across these buffers. The allocator may temporarily retain old and new storage. A cold 32,760-token input uses about 1,056 MiB for draft features alone. The target KV cache stays in FP16.
+
+Before the final history fix, an exploratory build tested four (maximum drafts, initial candidates) settings in forward and reverse order. Each pass included 128 output tokens each of code, French prose and JSON after warm-up. The two (6, 32,768) runs differed on code even at temperature zero. Timings varied widely. We kept (6, 32,768) and removed the calibration overrides. The other pairs were (4, 32,768), (6, 24,576) and (6, 16,384).
+
+### Codex under load
+
+These are functional checks using one warm turn per build and permission profile. Each turn completed one successful file read and returned the required Python markers. Answer lengths and digests differed. We did not execute generated code.
+
+| Profile | v0.1.0 output / duration | v0.2.0 output / duration | v0.1.0 → v0.2.0 |
+| --- | ---: | ---: | ---: |
+| Read-only | 1,628 / 48.33 s | 1,832 / 50.19 s | 33.69 → 36.50 tok/s |
+| Workspace write | 1,643 / 39.72 s | 1,619 / 42.99 s | 41.37 → 37.66 tok/s |
+
+The bridge reported 3,324 of 6,332 input tokens reused in read-only mode and 3,519 of 6,571 with write access. The old bridge always reported zero. The write-enabled sample took 8.2% longer, beyond the 5% tolerance in this single observation. These samples cannot establish a median or qualify the candidate. A repeat on stable AC power with the full benchmark above is required to assess the 50 tok/s target.
+
+### Streaming and text parity
+
+We ran the same three 512-token Responses prompts after the Codex turns and again with fresh processes. Each sequence started with a warm-up and an arithmetic check. One weather tool was advertised and remained unused. Values below are single observations of client throughput from first to last text (511 intervals). The orders were v0.2.0 first after Codex and v0.1.0 first on fresh processes.
+
+| Task | After Codex, v0.1.0 → v0.2.0 | Fresh, v0.1.0 → v0.2.0 | Matching characters from the start, fresh |
+| --- | ---: | ---: | ---: |
+| Code | 54.18 → 25.96 tok/s | 44.81 → 57.60 tok/s | 970 |
+| French prose | 32.54 → 24.71 tok/s | 31.79 → 40.61 tok/s | 508 |
+| JSON | 56.94 → 32.59 tok/s | 46.04 → 57.75 tok/s | All 1,322 |
+
+JSON and the arithmetic check matched across builds. Code and prose differed across builds and between sessions of the same build. Even the fresh-process warm-ups differed after 205 characters. These observations cannot isolate a single cause or demonstrate long-output parity. The speed ranking reversed between the two runs. Keep this candidate experimental.
+
 ## v0.1.0 on Apple M5
 
 On 18 December 2026 we built the [optional Fieldfare profile](../optimizations/README.md) from the pinned sources. The 65,536 token IDs and all 21 runtime resource files matched the locally tuned installation byte for byte. The executable was built locally with Swift 6.4.4. The loaded weights were unchanged.
@@ -67,7 +136,7 @@ The following measurements cover the initial commit (`a7de8f7`) on the same Mac 
 
 The median was **63.89 tokens/s** across three warm turns. Starting the server took another 3.87 seconds. The other Fieldfare process used 0.01 seconds of CPU time during this series.
 
-The external Fieldfare build used local changes to the draft vocabulary and expert selection, with up to six draft tokens per step. The [v0.1.0 build recipe](../optimizations/README.md) now reproduces these changes. Weights remain separate. A stock engine can produce different timings and text.
+The external Fieldfare build used local changes to the draft vocabulary and expert selection, with up to six draft tokens per step. The [v0.1.0 build recipe](https://github.com/bukowski777/litorne/blob/v0.1.0/optimizations/README.md) reproduces these changes. Weights remain separate. A stock engine can produce different timings and text.
 
 ### How much did the earlier results vary?
 

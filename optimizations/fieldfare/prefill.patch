@@ -1,0 +1,103 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+@@ -50,5 +51,5 @@ public final class DFlashDrafter {
+     private let vCache: [any MTLBuffer]
+-    /// Slots per layer's K/V cache: a sliding layer keeps only its window
+-    /// (plus two blocks) as a ring, the full layer every position.
+-    private let cacheCapacity: [Int]
++    /// Litorne: retain a full target rewind behind each sliding window.
++    /// Full attention keeps every position.
++    let cacheCapacity: [Int]
+     // Draft scratch, `maxRows` rows each.
+@@ -106,3 +107,3 @@ public final class DFlashDrafter {
+         cacheCapacity = config.slidingLayers.map { sliding in
+-            sliding ? min(maxContext, config.slidingWindow + 2 * Self.maxRows) : maxContext
++            sliding ? min(maxContext, config.slidingWindow + PrefillRuntimeConfig.maxChunkTokens) : maxContext
+         }
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+@@ -105,4 +106,5 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
+         try catchUp(to: startPosition)
+-        // A chunk's rows all land in the ring before the drafter reads them.
+-        try setRing(rows: min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
++        // Litorne: layer-major prefill reports all chunks together. Retain
++        // the entire new suffix until that callback, excluding any reused prefix.
++        try setRing(rows: tokens.count)
+         defer { try? setRing(rows: DFlashDrafter.baseFeatureRows) }
+@@ -115,4 +117,10 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
+                 // Each finished chunk's features are in the ring; queue them.
+-                do { try drafter.appendContext(rows: startPosition + completed - drafter.contextLength) }
+-                catch { failure = failure ?? error }
++                // Bound the Metal command buffer even for a full-context update.
++                do {
++                    let end = startPosition + completed
++                    while drafter.contextLength < end {
++                        try drafter.appendContext(rows: min(end - drafter.contextLength,
++                                                            PrefillRuntimeConfig.maxChunkTokens))
++                    }
++                } catch { failure = failure ?? error }
+                 onProgress(completed)
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+@@ -178,2 +178,6 @@ public func runRawCompletion(producer: some LogitProducer,
+         }
++        // Size working buffers only after the producer confirmed prefix reuse.
++        // Leave the KV capacity and the configured maximum chunk size intact.
++        let chunk = reused == 0 ? prefillConfig.chunkTokens
++            : PrefillRuntimeConfig.autoChunkTokens(promptTokens: prefillTokens.count, cap: prefillConfig.chunkTokens)
+         let result = try await chunked.prefillChunked(tokens: prefillTokens,
+@@ -181,3 +185,3 @@ public func runRawCompletion(producer: some LogitProducer,
+                                                       outputMode: outputMode,
+-                                                      config: prefillConfig,
++                                                      config: prefillConfig.replacingChunkTokens(chunk),
+                                                       into: scratch.logits) { done in
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+@@ -41,2 +41,14 @@ private func decode(_ producer: any FusedGreedyProducer & ChunkedPrefillRunner,
+ struct DFlashSpeculativeTests {
++    // Litorne: a rewind that the target accepts must retain all draft K/V too.
++    @Test func litorneDraftRetainsSlidingWindowAfterRewind() async throws {
++        let context = try MetalContext()
++        let model = try Model.load(directoryURL: try #require(installedCheckpointURL), device: context.device)
++        let drafter = try await DFlashDrafter(directory: try #require(installedDrafterURL), model: model,
++                                             context: context, maxContext: 8192)
++        for (capacity, sliding) in zip(drafter.cacheCapacity, drafter.config.slidingLayers) {
++            let window = drafter.config.slidingWindow
++            #expect(capacity == (sliding ? min(8192, window + PrefillRuntimeConfig.maxChunkTokens) : 8192))
++        }
++    }
++
+     /// Speculative decoding end to end against plain decoding on a chat
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Chunked.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Chunked.swift
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Chunked.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Chunked.swift
+@@ -75 +75,25 @@ extension RawCompletionLoopTests {
+ }
++
++extension RawCompletionLoopTests.ChunkedTestProducer: PrefixReusingProducer {
++    func canReuse(prefix position: Int) -> Bool { position <= 7936 }
++    func rewindForReuse(to position: Int) throws {}
++}
++
++extension RawCompletionLoopTests {
++    @Test(.enabled(if: installedCheckpointURL != nil, "local tokenizer required"))
++    func litorneSizesScratchAfterCheckingReuse() async throws {
++        let context = try MetalContext()
++        let tokenizer = try await GFTokenizer.load(forModelDirectory: try #require(installedCheckpointURL))
++        let scratch = try RawCompletionScratch(context: context, vocab: tokenizer.vocabSize)
++        let token = try #require(tokenizer.encode("a", addBOS: false).first)
++        for (prefix, cap, expected) in [(7936, 4096, 256), (7936, 128, 128), (7937, 4096, 4096)] {
++            let producer = ChunkedTestProducer(vocabSize: tokenizer.vocabSize, firstToken: token)
++            _ = try await runRawCompletion(
++                producer: producer, tokenizer: tokenizer, promptIds: Array(repeating: token, count: 8192),
++                config: GenerationConfig(maxNewTokens: 1, temperature: 0),
++                context: context, scratch: scratch, prefillConfig: .production(chunkTokens: cap),
++                reusingPrefix: prefix, onProgress: { _ in })
++            #expect(producer.lastConfig?.chunkTokens == expected)
++        }
++    }
++}

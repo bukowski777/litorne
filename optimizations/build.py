@@ -41,7 +41,8 @@ def checkout(source, output):
         "-q", "--depth=1", "--no-tags", "--no-recurse-submodules", source.as_uri(), REVISION)
     git("checkout", "-q", "--detach", REVISION)
     verify((output / "Package.resolved").read_bytes(), LOCK, "Package.resolved")
-    git("apply", "--whitespace=error-all", PATCHES / "dflash.patch", PATCHES / "expert-selection.patch")
+    git("apply", "--whitespace=error-all", PATCHES / "dflash.patch", PATCHES / "prefill.patch",
+        PATCHES / "expert-selection.patch")
 
 
 def sentences(data):

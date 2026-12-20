@@ -14,6 +14,7 @@ __pycache__/
 *.patch
 !optimizations/fieldfare/dflash.patch
 !optimizations/fieldfare/expert-selection.patch
+!optimizations/fieldfare/prefill.patch
 .waylog/
 .codex/
 *.pem

@@ -7,6 +7,14 @@ use tokio::sync::mpsc::Sender;
 const CALL_LINE: &str = "\n<tool_call>";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
 
+#[derive(Clone, Copy)]
+struct Counts {
+    prompt: u64,
+    output: u64,
+    cached: u64,
+    processed: u64,
+}
+
 pub fn id(prefix: &str) -> String {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("system entropy unavailable");
@@ -24,7 +32,7 @@ pub struct Events {
     message_id: String,
     text: String,
     sent: usize,
-    verified: Option<(Call, u64, u64)>,
+    verified: Option<(Call, Counts)>,
     started: bool,
     tools: Tools,
 }
@@ -196,8 +204,8 @@ impl Events {
         if reason != "stop" || retry.started || self.tools.parse(&retry.text)? != expected {
             return Err(UNCONFIRMED);
         }
-        let (input, output) = Self::counts(usage, timings)?;
-        self.verified = Some((expected, input, output));
+        let counts = Self::read_counts(usage, timings)?;
+        self.verified = Some((expected, counts));
         self.text.truncate(self.sent);
         Ok(())
     }
@@ -253,22 +261,55 @@ impl Events {
     }
 
     pub fn counts(usage: &Value, timings: &Value) -> Check<(u64, u64)> {
+        let counts = Self::read_counts(usage, timings)?;
+        Ok((counts.prompt, counts.output))
+    }
+
+    fn read_counts(usage: &Value, timings: &Value) -> Check<Counts> {
         let prompt = usage["prompt_tokens"]
             .as_u64()
             .ok_or("Missing input usage")?;
-        let tokens = usage["completion_tokens"]
+        let output = usage["completion_tokens"]
             .as_u64()
             .ok_or("Missing output usage")?;
-        let total = prompt.checked_add(tokens).ok_or("Invalid usage")?;
+        let total = prompt.checked_add(output).ok_or("Invalid usage")?;
+        let reported_processed = match timings.get("prompt_n") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or("Invalid cached input timings")?),
+        };
+        let (cached, processed) = match timings.get("cache_n") {
+            None | Some(Value::Null) => {
+                let processed = reported_processed.unwrap_or(prompt);
+                let cached = prompt
+                    .checked_sub(processed)
+                    .ok_or("Invalid cached input timings")?;
+                (cached, processed)
+            }
+            Some(value) => {
+                let cached = value.as_u64().ok_or("Invalid cached input timings")?;
+                let processed = prompt
+                    .checked_sub(cached)
+                    .ok_or("Invalid cached input timings")?;
+                if reported_processed != Some(processed) {
+                    return Err("Invalid cached input timings");
+                }
+                (cached, processed)
+            }
+        };
         if usage["total_tokens"].as_u64().is_some_and(|n| n != total)
-            || timings["predicted_n"].as_u64() != Some(tokens)
+            || timings["predicted_n"].as_u64() != Some(output)
             || timings["predicted_per_second"]
                 .as_f64()
-                .is_none_or(|rate| rate < 0.0)
+                .is_none_or(|rate| !rate.is_finite() || rate < 0.0)
         {
             return Err("Missing or inconsistent Fieldfare timings");
         }
-        Ok((prompt, tokens))
+        Ok(Counts {
+            prompt,
+            output,
+            cached,
+            processed,
+        })
     }
 
     pub async fn finish(&mut self, reason: &str, usage: &Value, timings: &Value) -> Check<Value> {
@@ -282,14 +323,20 @@ impl Events {
         } else {
             "completed"
         };
-        let (mut prompt, mut tokens) = Self::counts(usage, timings)?;
-        if let Some((_, input, output)) = &self.verified {
-            prompt = prompt.checked_add(*input).ok_or("Invalid usage")?;
-            tokens = tokens.checked_add(*output).ok_or("Invalid usage")?;
+        let first = Self::read_counts(usage, timings)?;
+        let (mut prompt, mut tokens, mut cached, mut processed) =
+            (first.prompt, first.output, first.cached, first.processed);
+        if let Some((_, second)) = &self.verified {
+            prompt = prompt.checked_add(second.prompt).ok_or("Invalid usage")?;
+            tokens = tokens.checked_add(second.output).ok_or("Invalid usage")?;
+            cached = cached.checked_add(second.cached).ok_or("Invalid usage")?;
+            processed = processed
+                .checked_add(second.processed)
+                .ok_or("Invalid usage")?;
         }
         let total = prompt.checked_add(tokens).ok_or("Invalid usage")?;
         self.response["usage"] = json!({"input_tokens":prompt, "output_tokens":tokens, "total_tokens":total,
-            "input_tokens_details":{"cached_tokens":0}, "output_tokens_details":{"reasoning_tokens":0}});
+            "input_tokens_details":{"cached_tokens":cached}, "output_tokens_details":{"reasoning_tokens":0}});
         let mut stats = json!({});
         for key in [
             "predicted_n",
@@ -298,13 +345,14 @@ impl Events {
             "prompt_n",
             "prompt_ms",
             "prompt_per_second",
+            "cache_n",
         ] {
             if timings[key].is_number() {
                 stats[key] = timings[key].clone();
             }
         }
         self.response["timings"] = if self.verified.is_some() {
-            json!({"prompt_n":prompt,"predicted_n":tokens,"model_requests":2})
+            json!({"cache_n":cached,"prompt_n":processed,"predicted_n":tokens,"model_requests":2})
         } else {
             stats
         };
@@ -323,7 +371,7 @@ impl Events {
         )
         .await?;
         let mut output = vec![item];
-        if let Some((call, _, _)) = self.verified.take() {
+        if let Some((call, _)) = self.verified.take() {
             let tool = self.tool(call, 1).await?;
             self.emit(
                 "response.output_item.done",

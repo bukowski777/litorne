@@ -173,3 +173,162 @@ async fn disagreeing_counts_fail_before_a_tool_is_emitted() {
         assert!(events.finish("stop", &usage, &stats).await.is_err());
     }
 }
+
+fn fieldfare_usage(prompt: u64, output: u64) -> Value {
+    json!({"prompt_tokens":prompt,"completion_tokens":output,"total_tokens":prompt + output})
+}
+
+fn fieldfare_timings(prompt: u64, cached: u64, output: u64) -> Value {
+    json!({"cache_n":cached,"prompt_n":prompt - cached,"predicted_n":output,
+        "predicted_per_second":70.0})
+}
+
+#[tokio::test]
+async fn report_fieldfare_cached_input_tokens() {
+    let mut events = Events::new(Tools::from_request(&json!({})).unwrap(), None);
+    events.delta("answer").await.unwrap();
+    let response = events
+        .finish(
+            "stop",
+            &fieldfare_usage(234, 12),
+            &fieldfare_timings(234, 145, 12),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        145
+    );
+    assert_eq!(response["timings"]["cache_n"], 145);
+    assert_eq!(response["timings"]["prompt_n"], 89);
+}
+
+#[tokio::test]
+async fn sum_cached_and_processed_input_across_tool_confirmation() {
+    let markup = r#"
+<tool_call>{"name":"lookup","arguments":{"id":1}}</tool_call>"#;
+    let tools = Tools::from_request(&base()).unwrap();
+    let mut events = Events::new(tools, None);
+    events.delta("I will check.").await.unwrap();
+    events.delta(markup).await.unwrap();
+    let expected = events.pending_call().unwrap().unwrap();
+    let mut retry = events.verifier();
+    retry.delta(markup).await.unwrap();
+    events
+        .verify(
+            expected,
+            retry,
+            "stop",
+            &fieldfare_usage(120, 8),
+            &fieldfare_timings(120, 75, 8),
+        )
+        .unwrap();
+    let response = events
+        .finish(
+            "stop",
+            &fieldfare_usage(100, 6),
+            &fieldfare_timings(100, 60, 6),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["usage"]["input_tokens"], 220);
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        135
+    );
+    assert_eq!(response["timings"]["cache_n"], 135);
+    assert_eq!(response["timings"]["prompt_n"], 85);
+    assert_eq!(response["timings"]["predicted_n"], 14);
+    assert_eq!(response["timings"]["model_requests"], 2);
+}
+
+#[tokio::test]
+async fn reject_inconsistent_fieldfare_cache_counts() {
+    for timings in [
+        json!({"cache_n":101,"prompt_n":0,"predicted_n":6,"predicted_per_second":70}),
+        json!({"cache_n":60,"prompt_n":41,"predicted_n":6,"predicted_per_second":70}),
+        json!({"cache_n":-1,"prompt_n":101,"predicted_n":6,"predicted_per_second":70}),
+    ] {
+        let mut events = Events::new(Tools::from_request(&json!({})).unwrap(), None);
+        events.delta("answer").await.unwrap();
+        assert!(
+            events
+                .finish("stop", &fieldfare_usage(100, 6), &timings)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn accept_legacy_timings_without_cache_count() {
+    let mut events = Events::new(Tools::from_request(&json!({})).unwrap(), None);
+    events.delta("answer").await.unwrap();
+    let response = events
+        .finish(
+            "stop",
+            &fieldfare_usage(100, 6),
+            &json!({"prompt_n":100,"predicted_n":6,"predicted_per_second":70}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        0
+    );
+    assert!(response["timings"]["cache_n"].is_null());
+}
+
+#[tokio::test]
+async fn infer_cached_input_from_legacy_processed_count() {
+    let mut events = Events::new(Tools::from_request(&json!({})).unwrap(), None);
+    events.delta("answer").await.unwrap();
+    let response = events
+        .finish(
+            "stop",
+            &fieldfare_usage(100, 6),
+            &json!({"prompt_n":60,"predicted_n":6,"predicted_per_second":70}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        40
+    );
+    assert_eq!(response["timings"]["prompt_n"], 60);
+}
+
+#[tokio::test]
+async fn sum_inferred_legacy_cache_across_tool_confirmation() {
+    let markup = r#"
+<tool_call>{"name":"lookup","arguments":{"id":1}}</tool_call>"#;
+    let mut events = Events::new(Tools::from_request(&base()).unwrap(), None);
+    events.delta("I will check.").await.unwrap();
+    events.delta(markup).await.unwrap();
+    let expected = events.pending_call().unwrap().unwrap();
+    let mut retry = events.verifier();
+    retry.delta(markup).await.unwrap();
+    events
+        .verify(
+            expected,
+            retry,
+            "stop",
+            &fieldfare_usage(120, 8),
+            &json!({"prompt_n":45,"predicted_n":8,"predicted_per_second":70}),
+        )
+        .unwrap();
+    let response = events
+        .finish(
+            "stop",
+            &fieldfare_usage(100, 6),
+            &json!({"prompt_n":40,"predicted_n":6,"predicted_per_second":70}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        135
+    );
+    assert_eq!(response["timings"]["prompt_n"], 85);
+    assert_eq!(response["timings"]["model_requests"], 2);
+}

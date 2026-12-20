@@ -7,7 +7,7 @@
 <p align="center"><strong>Utilisez Gemma 4 en local dans Codex CLI sur un Mac Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.1.0">v0.1.0</a> ·
+  <a href="docs/benchmark.md#v020-experimental">v0.2.0 expérimentale</a> ·
   <a href="#démarrage">Démarrage</a> ·
   <a href="#autoriser-les-modifications">Écriture</a> ·
   <a href="optimizations/README.md">Optimisations M5</a> ·
@@ -26,12 +26,14 @@ Litorne relie Codex CLI à [Fieldfare](https://github.com/zw5/ane-fieldfare) sur
 
 Les deux options sont indépendantes. Le profil M5 conserve les poids du modèle et les permissions de Codex.
 
+**La v0.2.0** indique combien de tokens d’entrée ont été réutilisés dans l’API Responses. Pour traiter les entrées DFlash de plus de 4 096 tokens et dimensionner les buffers temporaires selon la partie restant à lire, recompilez le [serveur M5](optimizations/README.md) avec le nouveau correctif.
+
 ## Démarrage
 
 Ce profil expérimental utilise Gemma 4 26B-A4B Instruct en 4 bits, Metal et DFlash. Installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Compilez la passerelle avec une version stable de Rust compatible avec l’édition 2024.
 
 ```sh
-git clone https://github.com/bukowski777/litorne.git
+git clone --branch experimental/v0.2.0 https://github.com/bukowski777/litorne.git
 cd litorne
 cargo build --release --locked
 ```

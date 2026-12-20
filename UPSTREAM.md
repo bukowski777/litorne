@@ -1,6 +1,6 @@
 # Credits and provenance
 
-[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. This repository includes two optional Swift patches and a reproducible build recipe. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
+[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. This repository includes three optional Swift patches and a reproducible build recipe. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
 
 ## Reference environment
 
@@ -16,7 +16,7 @@
 
 ## Optional engine changes
 
-The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch) and [partial expert selection](optimizations/fieldfare/expert-selection.patch) to the pinned ANE Fieldfare revision. Both patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
+The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch), [partial expert selection](optimizations/fieldfare/expert-selection.patch) and [chunked prefill](optimizations/fieldfare/prefill.patch) to the pinned ANE Fieldfare revision. The patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
 
 The generator tokenizes the training sentences in UD French-GSD, ranks the IDs by frequency and merges them into the Fieldfare vocabulary. The derived ranking is under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Keep the source credit, license link and description of the transformation with any redistributed ranking. See the [benchmark](docs/benchmark.md) for the conditions of the measurements.
 

@@ -43,6 +43,8 @@ All routes require `Authorization: Bearer <key>` and the literal host `127.0.0.1
 - `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.
 - Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported.
 
+`usage.input_tokens` counts the entire prompt. Its `input_tokens_details.cached_tokens` field counts the prefix reused by Fieldfare. When available, `timings.cache_n` and `timings.prompt_n` count reused and newly processed tokens respectively. If only `prompt_n` is available the bridge infers the cached count by subtraction. If neither counter is present it reports zero reuse. Inconsistent counts fail the request. For tool confirmation, the bridge sums each counter across both generations.
+
 ## Tools
 
 A client can declare a function with a JSON object schema. The snippet below uses an example client-side tool.

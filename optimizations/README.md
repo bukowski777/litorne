@@ -9,16 +9,19 @@ This optional build reproduces the Metal and DFlash settings used for the Litorn
 | [Bilingual ranking](build.py) | Keep the first 16,384 upstream token IDs. Count tokens in 14,450 French-GSD training sentences, breaking ties by first occurrence. Remove duplicates and fill the remaining slots from the original ranking to reach 65,536 IDs. |
 | [DFlash](fieldfare/dflash.patch) | Start with 32,768 candidates. The default block has at most one anchor plus six proposed tokens. The scheduler can shorten it or skip drafting. The target model still verifies proposals. |
 | [Expert selection](fieldfare/expert-selection.patch) | Reuse an index buffer and select the top candidates without sorting every score. This affects which experts the GPU prepares in advance, leaving the model’s routing decision intact. Equal scores prefer the lower index. |
+| [Chunked prefill](fieldfare/prefill.patch) | Preserve all new DFlash features across layer-major prefill. Submit at most 4,096 rows per Metal update. After confirmed prefix reuse, size temporary buffers for the remaining input. Keep the sliding history needed for a 4,096-token rewind. |
+
+The model keeps its 32,768-token context and FP16 KV cache. The four sliding DFlash layers reserve 63.5 MiB more in total on the reference checkpoint. This protects the drafter when the target rewinds beyond 32 tokens. The transient feature buffer takes 33,792 bytes per new token, with a 256-row minimum. Large cold prompts therefore cost more memory than short follow-ups.
 
 ## Build in a fresh directory
 
 Use an Apple Silicon Mac with macOS 26 or newer, Git, a Swift 6.2 or newer toolchain and native arm64 CPython 3.9+ with venv and pip. The reference build used Swift 6.4.4. Prepare the [Gemma and DFlash checkpoints](../docs/setup.md#what-you-need) first. Use the existing `tokenizer/tokenizer.json` inside the pinned 4-bit Gemma checkpoint. No weights are downloaded by this recipe.
 
-Review the two patches and [build script](build.py) before running them. Run the block from the Litorne checkout in a normal terminal. Set `model` to your converted Gemma directory. Pick a **new** path for `work` and keep it outside your projects.
+Review the three patches and [build script](build.py) before running them. Run the block from the Litorne checkout in a normal terminal. Set `model` to your converted Gemma directory. Pick a **new** path for `work` and keep it outside your projects.
 
 ```sh
 model="/absolute/path/to/gemma4.gturbo"
-work="$HOME/.local/share/litorne-m5-0.1.0"
+work="$HOME/.local/share/litorne-m5-0.2.0"
 (
   set -eu
   umask 077
@@ -48,11 +51,11 @@ The [pinned wheel](requirements.txt) supplies the local Hugging Face tokenizer. 
 
 The builder checks SHA-256 for the corpus, tokenizer, upstream vocabulary, dependency lock, generated vocabulary and packaged copy. The expected **ranking** digest is `9e356751a8e9a808a5efa3e9258384b084dfcabf73e55250da53bd9e444a5ea3`. Server binaries can differ between machines. Review your build and pin your own executable.
 
-Run the optional Swift tests with full Xcode selected. They use a separate build directory.
+Run the optional Swift tests with full Xcode selected. They use a separate build directory. The draft history test needs the DFlash checkpoint under `$work/optimized/checkpoints/dflash/gemma-4-26B-A4B-it-DFlash` (a symlink works). Check the test report for skips.
 
 ```sh
-swift test --package-path "$work/optimized" --scratch-path "$work/validation" \
-  -c release --force-resolved-versions --filter 'VerifyExpertSelectionTests|SpeculationPolicyTests|ServerIntegrationTests'
+ANE_FIELDFARE_TEST_CHECKPOINT="$model" swift test --package-path "$work/optimized" --scratch-path "$work/validation" \
+  -c release --force-resolved-versions --filter 'litorneSizesScratchAfterCheckingReuse|litorneDraftRetainsSlidingWindowAfterRewind|VerifyExpertSelectionTests|SpeculationPolicyTests|ServerIntegrationTests'
 ```
 
 In [Link your installation](../docs/setup.md#link-your-installation), keep the original model and drafter paths. Replace just the `server` assignment before running the setup block.
@@ -62,5 +65,7 @@ server="$work/optimized/.build/swift-hotpath/release/ANEFieldfareServer"
 ```
 
 Keep the Swift bundles next to the executable. Verify with `./examples/fieldfare --check`, then [measure both client profiles](../docs/benchmark.md). The runtime remains read-only by default. Throughput depends on workload, available GPU time and power conditions.
+
+With the server stopped, run `/usr/bin/python3 -I tests/prefill.py --backend ./examples/fieldfare` from the Litorne checkout. The test starts its own local server, checks DFlash and prefix counts across chunk boundaries, and exercises 32,760 input tokens with room for eight generated tokens. It prints timing and output digests and then stops the server.
 
 The Swift patches adapt ANE Fieldfare under [Apache 2.0](../LICENSE). The generated ranking incorporates [UD French-GSD](https://github.com/UniversalDependencies/UD_French-GSD/tree/7110d4660ba088b630eb5928a6a1d35523898e05) by Universal Dependencies contributors. Preserve attribution and [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) when sharing the derived ranking. The corpus and ranking are generated or obtained locally.

@@ -21,6 +21,13 @@ The [M5 recipe](optimizations/README.md) runs Git, a local tokenizer and SwiftPM
 
 On 18 December 2026, an OSV check of the pinned Fieldfare dependencies flagged Swift Crypto 4.5.0 for [RSA key parsing](https://github.com/apple/swift-crypto/security/advisories/GHSA-8q93-f6xh-4f6f) and [VOPRF](https://github.com/apple/swift-crypto/security/advisories/GHSA-jwv7-rv4f-rff2), and SwiftNIO 2.99.0 for [WebSocket decoding](https://github.com/apple/swift-nio/security/advisories/GHSA-qcc5-f287-vgmq). The affected code is in `CryptoExtras` and `NIOWebSocket`. Neither product appeared in the release build outputs or server symbols on the test Mac. Recheck the dependency graph before changing products, platforms or build options. This check covers the tested server only.
 
+On 20 December 2026 an offline Trivy scan flagged two additional high-severity advisories for the same SwiftNIO pin. Apple fixed both in 2.100.0. The v0.2.0 experiment keeps the upstream lock for reproducibility.
+
+- [CVE-2026-28980](https://github.com/apple/swift-nio/security/advisories/GHSA-rj37-6j9x-74q6) concerns NIOHTTP1 header decoding. The tested release server had no NIOHTTP1 symbols. Fieldfare uses Network.framework and its own [bounded parser](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareServerCore/HTTP/HTTPRequestParser.swift#L29-L39).
+- [CVE-2026-43671](https://github.com/apple/swift-nio/security/advisories/GHSA-r3rc-9hpw-54v9) concerns oversized ByteBuffer indices and lengths. NIOCore and ByteBuffer symbols are present. The parser defaults to 32 KiB of headers and a 16 MiB body. These limits reduce exposure through HTTP. Symbol and source inspection cannot establish that all paths are safe.
+
+Keep the experimental build local. Update and retest the pinned engine dependencies before distributing a binary.
+
 ## Opting into edits
 
 Launch from a dedicated project directory. With `--workspace-write`, commands can create, overwrite and delete ordinary project files. Use version control or a backup. Review changes, including untracked files and any code or scripts that might run later. Quitting the client discards its permission settings. File changes persist.
