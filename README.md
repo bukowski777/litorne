@@ -2,12 +2,13 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Litorne, a fieldfare with a chevron on its wing and three connected breast spots">
 </p>
 
-<h1 align="center">Litorne</h1>
+<h1 align="center">Litorne v0.2.1</h1>
 
 <p align="center"><strong>Run Gemma 4 locally in Codex CLI on Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Download v0.2.1</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-source.zip">Download source ZIP</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Release notes</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#project-edits">Project edits</a> ·
   <a href="optimizations/README.md">M5 optimizations</a> ·
@@ -19,21 +20,33 @@
 
 Litorne connects Codex CLI to [Fieldfare](https://github.com/zw5/ane-fieldfare) on your Mac. The Rust bridge translates Responses API requests into Chat Completions, streams replies and validates tool calls. Codex controls which commands run.
 
-| Option | How it works |
-| --- | --- |
-| **Project edits** | Start read-only or add `--workspace-write` to let Codex create, edit and delete ordinary files in the current project for one session. |
-| **M5 optimizations** | [Build a separate Fieldfare server](optimizations/README.md). DFlash starts with 32,768 candidates ranked for English and French and proposes up to six tokens per step. The server selects experts to prepare on the GPU without sorting every score. |
+## Codex performance on Apple M5
 
-The options are independent. The M5 profile leaves model weights and Codex permissions unchanged.
+On a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns**. All 18 file reads across both versions succeeded.
 
-**v0.2.1** stabilizes the prompt prefix for successive `--connect` clients on a [shared server](docs/api.md). In the same workspace and permission mode, Codex gets a fresh empty directory at the same path. This lets Fieldfare reuse more of the KV cache. The v0.2.0 M5 engine remains compatible.
+| Per-turn metric | v0.2.0 | v0.2.1 |
+| --- | ---: | ---: |
+| Median throughput, including CLI and tools | 42.74 tok/s | **53.90 tok/s** |
+| Turns above 50 tok/s | 1 of 9 | **7 of 9** |
+| Median elapsed time | 42.61 s | **32.36 s** |
+| Median uncached input tokens | 3,244 | **251** |
+
+Each turn starts a Codex client, reads a file and generates Python code and tests. Background load varied during generation. No pair met every load-matching criterion. The measurements do not establish sustained throughput of 50 tok/s.
+
+[Method and detailed results](docs/benchmark.md#v021-experimental) · [M5 measurements in JSON](https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-m5.json) · [Run the benchmark](docs/benchmark.md#run-it)
+
+## Reuse the KV cache
+
+Start a [local server with `--serve`](docs/api.md), then use `--connect` from the same project with the same permissions. Each client gets a fresh empty directory at the same path. This keeps the beginning of the prompt stable so Fieldfare can reuse earlier computations. Concurrent clients get separate paths. Standalone launches start their own engine.
+
+The [M5 profile](optimizations/README.md) uses Metal and DFlash with a 32,768-token shortlist and up to six proposed tokens per step. If you already built that engine for v0.2.0, you can keep it.
 
 ## Quick start
 
-This experimental setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. Install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support.
+This experimental setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. Install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you downloaded the [v0.2.1 ZIP](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), run just the last command inside the extracted folder. For the main branch, run the full block.
 
 ```sh
-git clone --branch v0.2.1 https://github.com/bukowski777/litorne.git
+git clone --branch main https://github.com/bukowski777/litorne.git
 cd litorne
 cargo build --release --locked
 ```
@@ -55,7 +68,7 @@ cd /path/to/your/project
 
 ## Project edits
 
-Quit the read-only session. From the same project directory, enable writes for this client.
+Sessions start read-only. Quit the session and use `--workspace-write` to let this client create, edit and delete ordinary files in the current project.
 
 ```sh
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
@@ -67,21 +80,6 @@ Try asking *“Add a test for this function, run it and show me the diff.”* Re
 > Back up your project first. Tool commands have no network access in either mode. The [sandbox](SECURITY.md) blocks common secret paths such as `.env` and `.ssh`, but readable files can still contain secrets. Keep both services on loopback.
 
 Using a shared server? Pass `--connect --workspace-write` to the client that needs edits. See [permissions and tests](docs/setup.md#choose-what-codex-can-change).
-
-## Measure your Mac
-
-On a 32 GB M5 on AC power, [v0.2.1](docs/benchmark.md#v021-experimental) reached a **median of 53.90 tok/s** across nine read-only Codex turns. Seven exceeded 50 tok/s. The v0.2.0 median was 42.74 tok/s across nine turns. Median uncached input fell from 3,244 to 251 tokens. Background load varied and no pair met every comparison criterion.
-
-### Earlier measurements
-
-We tested [v0.1.0](https://github.com/bukowski777/litorne/releases/tag/v0.1.0) on a 32 GB M5 with the optional optimizations. Each median covers three warm turns including CLI startup, a file read and a Python answer.
-
-| Codex session | On AC power | On low battery |
-| --- | ---: | ---: |
-| Read-only | **50.91 tok/s** | 45.04 tok/s |
-| `--workspace-write` | **52.21 tok/s** | Not tested |
-
-Both modes ran the same read task. A separate test verified a file copy on disk. [See all results and run the benchmark](docs/benchmark.md).
 
 ## API and development
 

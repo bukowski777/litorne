@@ -21,7 +21,7 @@ Review the three patches and [build script](build.py) before running them. Run t
 
 ```sh
 model="/absolute/path/to/gemma4.gturbo"
-work="$HOME/.local/share/litorne-m5-0.2.0"
+work="$HOME/.local/share/litorne-m5-0.2.1"
 (
   set -eu
   umask 077
