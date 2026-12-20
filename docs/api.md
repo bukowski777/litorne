@@ -38,6 +38,8 @@ All routes require `Authorization: Bearer <key>` and the literal host `127.0.0.1
 | GET | `/v1/models` | The single supported model |
 | POST | `/v1/responses` | A text turn or tool call |
 
+Starting with v0.2.1, authenticated `GET /v1/models` responses include an optional `X-Litorne-Session` header. This random identifier is constant for one bridge process and grants no access. The launcher uses it to scope the temporary path for sequential `--connect` clients. A new bridge starts a new scope. Standalone launches start a fresh engine and an isolated client as before.
+
 - Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. API clients supply their own instructions. The Codex model catalog is client-side.
 - Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 4,096 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
 - `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.

@@ -15,13 +15,15 @@ Review `--backend` before use. The launcher script itself starts with your accou
 
 The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
 
+Successive `--connect` clients can use the same path for a fresh temporary home. The path depends on a random bridge instance ID, the project directory and the permission mode. Each client must create its directory exclusively with mode 0700. After the client exits, the launcher moves the directory into its own scratch space for cleanup. A concurrent client, an occupied path (including a symlink), an older bridge or a shared temporary root causes a fallback to a random home. A forced termination can leave an occupied path. Restarting the bridge changes the scope without adopting or deleting the old directory.
+
 ## Optional Fieldfare build
 
 The [M5 recipe](optimizations/README.md) runs Git, a local tokenizer and SwiftPM under your normal account before the engine sandbox applies. Use a trusted checkout, toolchain and package caches. Check the patches, dependency lock, weights and resource bundles before activating a build. The builder checks the vocabulary digest during preparation. The runtime pin covers only the executable.
 
 On 18 December 2026, an OSV check of the pinned Fieldfare dependencies flagged Swift Crypto 4.5.0 for [RSA key parsing](https://github.com/apple/swift-crypto/security/advisories/GHSA-8q93-f6xh-4f6f) and [VOPRF](https://github.com/apple/swift-crypto/security/advisories/GHSA-jwv7-rv4f-rff2), and SwiftNIO 2.99.0 for [WebSocket decoding](https://github.com/apple/swift-nio/security/advisories/GHSA-qcc5-f287-vgmq). The affected code is in `CryptoExtras` and `NIOWebSocket`. Neither product appeared in the release build outputs or server symbols on the test Mac. Recheck the dependency graph before changing products, platforms or build options. This check covers the tested server only.
 
-On 20 December 2026 an offline Trivy scan flagged two additional high-severity advisories for the same SwiftNIO pin. Apple fixed both in 2.100.0. The v0.2.0 experiment keeps the upstream lock for reproducibility.
+On 20 December 2026 an offline Trivy scan flagged two additional high-severity advisories for the same SwiftNIO pin. Apple fixed both in 2.100.0. The v0.2.0 and v0.2.1 experiments keep the upstream lock for reproducibility.
 
 - [CVE-2026-28980](https://github.com/apple/swift-nio/security/advisories/GHSA-rj37-6j9x-74q6) concerns NIOHTTP1 header decoding. The tested release server had no NIOHTTP1 symbols. Fieldfare uses Network.framework and its own [bounded parser](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareServerCore/HTTP/HTTPRequestParser.swift#L29-L39).
 - [CVE-2026-43671](https://github.com/apple/swift-nio/security/advisories/GHSA-r3rc-9hpw-54v9) concerns oversized ByteBuffer indices and lengths. NIOCore and ByteBuffer symbols are present. The parser defaults to 32 KiB of headers and a 16 MiB body. These limits reduce exposure through HTTP. Symbol and source inspection cannot establish that all paths are safe.

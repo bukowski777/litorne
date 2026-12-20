@@ -34,6 +34,7 @@ type Body = UnsyncBoxBody<Bytes, Infallible>;
 struct Local {
     bearer: String,
     upstream: String,
+    session: header::HeaderValue,
     slot: Arc<Semaphore>,
 }
 
@@ -90,11 +91,15 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     match (req.method().as_str(), req.uri().path()) {
         ("GET", "/health") => return reply(S::OK, json!({"status":"ok"})),
         ("GET", "/v1/models") => {
-            return reply(
+            let mut models = reply(
                 S::OK,
                 json!({"object":"list","data":[
             {"object":"model","id":MODEL,"created":0,"owned_by":"local"}]}),
             );
+            models
+                .headers_mut()
+                .insert("x-litorne-session", local.session.clone());
+            return models;
         }
         ("POST", "/v1/responses") => (),
         _ => return error(S::NOT_FOUND, "Unsupported path or method"),
@@ -184,6 +189,7 @@ async fn main() -> ExitCode {
     let local = Arc::new(Local {
         bearer: format!("Bearer {client}"),
         upstream,
+        session: events::id("session").parse().expect("ASCII session ID"),
         slot: Arc::new(Semaphore::new(1)),
     });
     let Ok(listener) = TcpListener::bind(ADDR).await else {

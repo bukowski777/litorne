@@ -7,7 +7,7 @@
 <p align="center"><strong>Run Gemma 4 locally in Codex CLI on Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="docs/benchmark.md#v020-experimental">Experimental v0.2.0</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Download v0.2.1</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#project-edits">Project edits</a> ·
   <a href="optimizations/README.md">M5 optimizations</a> ·
@@ -26,14 +26,14 @@ Litorne connects Codex CLI to [Fieldfare](https://github.com/zw5/ane-fieldfare) 
 
 The options are independent. The M5 profile leaves model weights and Codex permissions unchanged.
 
-**v0.2.0** reports reused input tokens in the Responses API. To process DFlash prompts beyond 4,096 tokens and size temporary buffers for the uncached suffix, rebuild the [M5 server](optimizations/README.md) with the new prefill patch. The bridge alone cannot change engine behavior.
+**v0.2.1** stabilizes the prompt prefix for successive `--connect` clients on a [shared server](docs/api.md). In the same workspace and permission mode, Codex gets a fresh empty directory at the same path. This lets Fieldfare reuse more of the KV cache. The v0.2.0 M5 engine remains compatible.
 
 ## Quick start
 
 This experimental setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. Install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support.
 
 ```sh
-git clone --branch experimental/v0.2.0 https://github.com/bukowski777/litorne.git
+git clone --branch v0.2.1 https://github.com/bukowski777/litorne.git
 cd litorne
 cargo build --release --locked
 ```
@@ -69,6 +69,10 @@ Try asking *“Add a test for this function, run it and show me the diff.”* Re
 Using a shared server? Pass `--connect --workspace-write` to the client that needs edits. See [permissions and tests](docs/setup.md#choose-what-codex-can-change).
 
 ## Measure your Mac
+
+On a 32 GB M5 on AC power, [v0.2.1](docs/benchmark.md#v021-experimental) reached a **median of 53.90 tok/s** across nine read-only Codex turns. Seven exceeded 50 tok/s. The v0.2.0 median was 42.74 tok/s across nine turns. Median uncached input fell from 3,244 to 251 tokens. Background load varied and no pair met every comparison criterion.
+
+### Earlier measurements
 
 We tested [v0.1.0](https://github.com/bukowski777/litorne/releases/tag/v0.1.0) on a 32 GB M5 with the optional optimizations. Each median covers three warm turns including CLI startup, a file read and a Python answer.
 

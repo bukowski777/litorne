@@ -7,7 +7,7 @@
 <p align="center"><strong>Utilisez Gemma 4 en local dans Codex CLI sur un Mac Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="docs/benchmark.md#v020-experimental">v0.2.0 expérimentale</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Télécharger la v0.2.1</a> ·
   <a href="#démarrage">Démarrage</a> ·
   <a href="#autoriser-les-modifications">Écriture</a> ·
   <a href="optimizations/README.md">Optimisations M5</a> ·
@@ -26,14 +26,14 @@ Litorne relie Codex CLI à [Fieldfare](https://github.com/zw5/ane-fieldfare) sur
 
 Les deux options sont indépendantes. Le profil M5 conserve les poids du modèle et les permissions de Codex.
 
-**La v0.2.0** indique combien de tokens d’entrée ont été réutilisés dans l’API Responses. Pour traiter les entrées DFlash de plus de 4 096 tokens et dimensionner les buffers temporaires selon la partie restant à lire, recompilez le [serveur M5](optimizations/README.md) avec le nouveau correctif.
+**La v0.2.1** stabilise le préfixe du prompt pour les clients `--connect` successifs du [même serveur](docs/api.md). À projet et permissions identiques, Codex retrouve le même chemin temporaire dans un dossier vide. Fieldfare peut ainsi réutiliser davantage de tokens du cache KV. Le moteur M5 de la v0.2.0 reste compatible.
 
 ## Démarrage
 
 Ce profil expérimental utilise Gemma 4 26B-A4B Instruct en 4 bits, Metal et DFlash. Installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Compilez la passerelle avec une version stable de Rust compatible avec l’édition 2024.
 
 ```sh
-git clone --branch experimental/v0.2.0 https://github.com/bukowski777/litorne.git
+git clone --branch v0.2.1 https://github.com/bukowski777/litorne.git
 cd litorne
 cargo build --release --locked
 ```
@@ -69,6 +69,10 @@ Essayez *« Ajoute un test pour cette fonction, exécute-le et montre-moi les ch
 Sur un serveur partagé, passez `--connect --workspace-write` au client qui doit écrire. Consultez le [guide des permissions et des tests](docs/setup.md#choose-what-codex-can-change).
 
 ## Performances sur M5
+
+Sur un M5 de 32 Go alimenté sur secteur, la [v0.2.1](docs/benchmark.md#v021-experimental) a atteint **53,90 tok/s en médiane** sur neuf tours Codex en lecture seule. Sept ont dépassé 50 tok/s. La v0.2.0 a atteint 42,74 tok/s sur neuf tours. Le nombre médian de tokens d’entrée à recalculer est passé de 3 244 à 251. La charge du Mac a varié et aucune paire n’a satisfait tous les critères de comparaison.
+
+### Mesures historiques
 
 Essais de la [v0.1.0](https://github.com/bukowski777/litorne/releases/tag/v0.1.0) sur un M5 de 32 Go avec les optimisations. Chaque médiane couvre trois tours à chaud et inclut le démarrage du client, la lecture d’un fichier et la réponse en Python.
 

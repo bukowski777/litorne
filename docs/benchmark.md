@@ -29,6 +29,23 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## v0.2.1 experimental
+
+The v0.2.1 launcher keeps the path in Codex's system message stable for successive connections to one bridge in the same project and permission mode. Each client starts with an empty directory. Fieldfare still checks the exact token prefix and its retained context. A different project, a change to the conversation or a long response can reduce reuse.
+
+To check the effect, compare `input_tokens - cached_input_tokens` in Codex usage alongside elapsed time. These totals include the initial request and the request after the file read. A confirmation can add a third generation. A high cache hit rate alone does not establish a speedup.
+
+On 20 December 2026, we ran four blocks in the order A, B, B, A on a 32 GB M5 with macOS 27.3, Codex CLI 0.179.0 and AC power. Each block used a fresh server, one warm-up and three timed read-only clients. Both release builds used the same pinned M5 engine (`19b516f4`), weights and workload. All twelve file reads and response checks passed.
+
+| Version | First block, tok/s | Second block, tok/s | Median | Turns ≥ 50 | Median uncached input tokens |
+| --- | --- | --- | ---: | ---: | ---: |
+| A · v0.2.0 | 43.30, 46.44, 43.65 | 41.81, 42.74, 39.54 | 43.02 | 0/6 | 3,241 |
+| B · v0.2.1 | 45.73, 53.96, 49.08 | 50.92, 52.61, 54.42 | 51.77 | 4/6 | 250 |
+
+These are observations under varying load. None of the six pairs met all load criteria. We paired equal turn positions in adjacent blocks, requiring pre-turn CPU idle and GPU usage and in-turn CPU idle to differ by at most 10 percentage points each, in-turn CPU idle of at least 65% and a swap traffic difference of at most 15 MiB/s. A separate idle check required at least 80% CPU idle and at most 15% GPU usage over the ten seconds before a turn. The difference between the two medians cannot be attributed solely to the launcher.
+
+A second run waited until the starting CPU and GPU readings were within ten percentage points of each corresponding baseline turn. All six file reads and response checks passed. The v0.2.0 rates were 40.83, 41.28 and 50.14 tok/s. The v0.2.1 rates were 53.90, 64.59 and 67.71 tok/s. All three pairs still missed the CPU idle floor during generation. Two also missed the swap criterion. The measurements show that v0.2.1 can exceed 50 tok/s on this workload. They do not establish sustained throughput or a matched-load speedup.
+
 ## v0.2.0 experimental
 
 On 20 December 2026 we tested two isolated release builds on a 32 GB M5 with macOS 27.3, Swift 6.4.4, Rust 1.93.0 and Codex CLI 0.179.0. Both used the same 4-bit Gemma 4 26B-A4B IT, DFlash, Metal and 32,768-token window. The test build reused the verified bilingual ranking from the existing installation. The v0.1.0 engine digest starts with `a3ceb342`, the local candidate with `19b516f4`. Other applications were active. The battery was discharging and the power source changed during testing. The historical AC results below are a separate experiment.

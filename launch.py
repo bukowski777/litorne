@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -54,7 +55,7 @@ def ready(proc, port, key):
             conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + key})
             res = conn.getresponse()
             if res.status == 200 and MODEL in res.read(65536).decode():
-                return
+                return res.getheader("X-Litorne-Session")
             raise RuntimeError(f"Model or authentication mismatch on port {port}.")
         except (OSError, HTTPException):
             if proc is None:
@@ -112,8 +113,29 @@ def session_catalog(home, workspace_write):
     return path
 
 
-def cli(stack, key, prompt, as_json, workspace_write):
-    home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="local-codex-"))).resolve()
+def client_home(stack, session, workspace_write):
+    """Keep the prompt prefix stable across connections, never the client files."""
+    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="local-codex-"))).resolve()
+    if not session or not re.fullmatch(r"session_[0-9a-f]{32}", session):
+        return scratch
+    workspace = Path.cwd()
+    parent = scratch.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077 or workspace in scratch.parents:
+        return scratch
+    scope = session.encode("ascii") + bytes([workspace_write]) + os.fsencode(workspace)
+    home = scratch.parent / ("local-codex-" + hashlib.sha256(scope).hexdigest()[:16])
+    try:
+        home.mkdir(mode=0o700)
+    except FileExistsError:
+        # Another client, a stale directory or a symlink. Never adopt it.
+        return scratch
+    # After Codex exits, detach our directory before TemporaryDirectory removes it.
+    stack.callback(home.rename, scratch / "finished")
+    return home
+
+
+def cli(stack, key, prompt, as_json, workspace_write, session=None):
+    home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
     env = {**BASE, API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
@@ -192,15 +214,14 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
     with ExitStack() as stack:
-        if args.connect:
-            ready(None, 18087, key)
+        session = ready(None, 18087, key) if args.connect else None
         if not args.serve and not CODEX.is_file():
             parser.error(f"Cannot find Codex at {CODEX}")
         services = () if args.connect else start(stack, args.backend.resolve(strict=True), key)
         print("Litorne · Gemma 4 · Fieldfare · http://127.0.0.1:18087/v1 · local", file=sys.stderr, flush=True)
         if args.workspace_write:
             print(f"workspace-write · {Path.cwd()}", file=sys.stderr, flush=True)
-        client = None if args.serve else cli(stack, key, args.prompt, args.json, args.workspace_write)
+        client = None if args.serve else cli(stack, key, args.prompt, args.json, args.workspace_write, session)
         while all(proc.poll() is None for proc in services):
             if client is not None:
                 try:

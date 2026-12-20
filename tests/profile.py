@@ -1,5 +1,6 @@
 """Check the per-session model description without requiring a Mac or weights."""
 
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,76 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import launch  # noqa: E402
+
+
+class ClientHome(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.parent = Path(private.name).resolve()
+        tmp = patch.object(tempfile, "tempdir", str(self.parent))
+        tmp.start()
+        self.addCleanup(tmp.stop)
+
+    def home(self, stack, session="session_" + "a" * 32, write=False):
+        return launch.client_home(stack, session, write)
+
+    def test_same_path_is_empty_on_reconnect_and_separate_while_busy(self):
+        with ExitStack() as first:
+            path = self.home(first)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            (path / "private").write_text("first client")
+            with ExitStack() as second:
+                concurrent = self.home(second)
+                self.assertNotEqual(path, concurrent)
+                self.assertFalse((concurrent / "private").exists())
+            self.assertEqual((path / "private").read_text(), "first client")
+        self.assertFalse(path.exists())
+        with ExitStack() as third:
+            self.assertEqual(path, self.home(third))
+            self.assertEqual(list(path.iterdir()), [])
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_no_reuse_across_servers_workspaces_or_permissions(self):
+        with ExitStack() as stack:
+            original = self.home(stack)
+        with ExitStack() as stack:
+            self.assertNotEqual(original, self.home(stack, write=True))
+            self.assertNotEqual(original, self.home(stack, session="session_" + "b" * 32))
+            with patch.object(Path, "cwd", return_value=self.parent / "project"):
+                self.assertNotEqual(original, self.home(stack))
+
+    def test_existing_link_or_directory_is_never_used_or_removed(self):
+        with ExitStack() as stack:
+            path = self.home(stack)
+        target = self.parent / "existing"
+        target.mkdir()
+        path.symlink_to(target)
+        with ExitStack() as stack:
+            self.assertNotEqual(path, self.home(stack))
+        self.assertTrue(path.is_symlink())
+        path.unlink()
+        path.mkdir()
+        with ExitStack() as stack:
+            self.assertNotEqual(path, self.home(stack))
+        self.assertTrue(path.is_dir())
+
+    def test_legacy_server_or_shared_tmp_uses_fresh_paths(self):
+        for session in (None, "../../outside", "session_" + "a" * 32):
+            with self.subTest(session=session):
+                if session and session.startswith("session_"):
+                    self.parent.chmod(0o755)
+                with ExitStack() as stack:
+                    first = self.home(stack, session)
+                with ExitStack() as stack:
+                    self.assertNotEqual(first, self.home(stack, session))
+
+    def test_temp_root_inside_workspace_uses_fresh_paths(self):
+        with patch.object(Path, "cwd", return_value=self.parent):
+            with ExitStack() as stack:
+                first = self.home(stack)
+            with ExitStack() as stack:
+                self.assertNotEqual(first, self.home(stack))
 
 
 class Profile(unittest.TestCase):

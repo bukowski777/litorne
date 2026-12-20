@@ -26,6 +26,24 @@ class Witness(http.server.BaseHTTPRequestHandler):
 
 
 class Permissions(protocol.LocalBridge):
+    def test_fresh_clients_keep_the_same_system_prefix(self):
+        with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            project = Path(root) / "project"
+            project.mkdir()
+            for _ in range(2):
+                result = subprocess.run(
+                    [sys.executable, "-I", protocol.ROOT / "launch.py", "--connect",
+                     "--json", "Answer OK without using tools."],
+                    cwd=project, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                    env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LITORNE_API_KEY": protocol.CLIENT,
+                         "TMPDIR": root},
+                )
+                self.assertEqual(result.returncode, 0)
+            self.assertEqual(len(self.mock.received), 2)
+            first, second = [req["messages"][0] for _, _, req in self.mock.received]
+            self.assertEqual(first["role"], "system")
+            self.assertTrue(first == second, "The system prompt changed across fresh clients")
+
     def test_write_then_default_on_the_same_server(self):
         with http.server.HTTPServer(("127.0.0.1", 0), Witness) as witness:
             witness.hits = 0
