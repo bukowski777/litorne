@@ -51,6 +51,8 @@ This one-time setup stops if the runtime directory already exists. Inspect the l
 
 To work in a different directory, use absolute paths for both the launcher and the backend. The folder you start from becomes the Codex workspace.
 
+Put your project rules in an `AGENTS.md` file in that folder. Litorne gives Codex a copy when the session starts, up to 32 KiB. `AGENTS.override.md` takes precedence. Files in parent folders or subfolders are ignored, and so is a link that points outside the project.
+
 The launcher reads the Apple chip name for the temporary model catalog. If it cannot identify the chip, the catalog says *Apple Silicon*. The model family, quantization and use of DFlash come from the reference profile. Edit [gemma4.json](../gemma4.json) if your setup differs. Restart Codex to reload the profile.
 
 ## Connect MCP tools

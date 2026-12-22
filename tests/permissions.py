@@ -104,6 +104,18 @@ class Permissions(protocol.LocalBridge):
             self.assertEqual(run({}).returncode, 0)
             self.assertNotIn("mcp__math", self.mock.received[0][2]["messages"][0]["content"])
 
+    def test_project_instructions_reach_the_model(self):
+        with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            rule = "Rule " + secrets.token_hex(8)
+            (Path(root) / "AGENTS.md").write_text(rule)
+            result = subprocess.run(
+                [sys.executable, "-I", protocol.ROOT / "launch.py", "--connect", "--json", "Answer OK."],
+                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LITORNE_API_KEY": protocol.CLIENT},
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(rule, str(self.mock.received[0][2]["messages"]))
+
     def test_fresh_clients_keep_the_same_system_prefix(self):
         with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
             project = Path(root) / "project"

@@ -136,6 +136,28 @@ class Profile(unittest.TestCase):
                       + '={trust_level="untrusted"}}', configs)
         self.assertFalse(any(c.startswith("mcp_servers.") for c in configs))
 
+    def test_project_rules_come_from_the_workspace_only(self):
+        with tempfile.TemporaryDirectory() as base:
+            work, home = Path(base).resolve() / "work", Path(base) / "home"
+            work.mkdir()
+            home.mkdir()
+            copy, outside = home / "AGENTS.md", work.parent / "private.md"
+            outside.write_text("private")
+            with patch.object(launch.Path, "cwd", return_value=work):
+                launch.project_rules(home)
+                self.assertFalse(copy.exists())
+                (work / "AGENTS.md").symlink_to(outside)
+                launch.project_rules(home)
+                self.assertFalse(copy.exists())
+                (work / "AGENTS.md").unlink()
+                (work / "CLAUDE.md").write_text("shared é")
+                (work / "AGENTS.md").symlink_to("CLAUDE.md")
+                launch.project_rules(home)
+                self.assertEqual(copy.read_text(encoding="utf-8"), "shared é")
+                (work / "AGENTS.override.md").write_text("é" * 20000)
+                launch.project_rules(home)
+                self.assertEqual(copy.read_text(encoding="utf-8"), "é" * 16384)
+
     def test_isolated_mcp_settings(self):
         for prompt in [None, "one turn"]:
             with self.subTest(prompt=prompt), tempfile.TemporaryDirectory() as root, ExitStack() as stack:

@@ -169,6 +169,19 @@ def client_home(stack, session, workspace_write):
     return home
 
 
+def project_rules(codex_home):
+    """Codex skips AGENTS.md in an untrusted project. Pass a copy as the client's own instructions."""
+    root = Path.cwd()
+    for name in ("AGENTS.override.md", "AGENTS.md"):
+        file = (root / name).resolve()
+        # A link must not pull a private file into the prompt.
+        if file.is_file() and file.suffix == ".md" and root in file.parents:
+            with file.open("rb") as source:
+                rules = source.read(32768).decode("utf-8", "ignore")
+            (codex_home / "AGENTS.md").write_text(rules, encoding="utf-8")
+            return
+
+
 def read_mcp(path):
     """Translate a closed subset of Codex MCP settings to native -c overrides."""
     def unique(pairs):
@@ -263,6 +276,7 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         mcp=None):
     home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
+    project_rules(home / "codex")
     (home / "tmp").mkdir(mode=0o700)
     env = {**BASE, "PATH": tool_path(), API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
            "CFFIXED_USER_HOME": str(home), "TMPDIR": str(home / "tmp") + "/",
