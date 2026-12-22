@@ -132,6 +132,69 @@ class Profile(unittest.TestCase):
         configs = [command[i + 1] for i, value in enumerate(command[:-1]) if value == "-c"]
         self.assertIn('approval_policy="never"', configs)
         self.assertIn("skills.include_instructions=false", configs)
+        self.assertIn('projects={' + json.dumps(str(Path.cwd()), ensure_ascii=False)
+                      + '={trust_level="untrusted"}}', configs)
+        self.assertFalse(any(c.startswith("mcp_servers.") for c in configs))
+
+    def test_isolated_mcp_settings(self):
+        for prompt in [None, "one turn"]:
+            with self.subTest(prompt=prompt), tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                path = Path(root) / "config with spaces.json"
+                path.write_text(json.dumps({"mcp_servers": {
+                    "docs": {"command": "/path with spaces/server", "enabled_tools": ["read.v1"],
+                             "env_vars": ["LITORNE_MCP_TEST"], "required": True},
+                    "other": {"url": "http://127.0.0.1:8123/mcp", "enabled_tools": ["read"]},
+                    "off": {"enabled": False, "command": "/off"}
+                }}))
+                stack.enter_context(patch.dict(os.environ, {"LITORNE_MCP_TEST": "synthetic-secret",
+                                                           "OTHER_KEY": "global-secret"}))
+                stack.enter_context(patch.object(launch, "CODEX", Path(sys.executable)))
+                stack.enter_context(patch.object(launch.subprocess, "check_output", return_value=""))
+                start = stack.enter_context(patch.object(launch.subprocess, "Popen"))
+                launch.cli(stack, "k" * 64, prompt, True, False, mcp=launch.read_mcp(path))
+                cmd, env = start.call_args.args[0], start.call_args.kwargs["env"]
+                self.assertEqual(len([s for s in cmd if str(s).startswith("mcp_servers.")]), 2)
+                self.assertNotIn("synthetic-secret", str(cmd))
+                self.assertNotIn("OTHER_KEY", env)
+                self.assertEqual(env["LITORNE_MCP_TEST"], "synthetic-secret")
+                self.assertNotIn("/off", str(cmd))
+                self.assertEqual("--ignore-user-config" in cmd, prompt is not None)
+                self.assertIn("permissions.gemma_readonly.network.enabled=false", cmd)
+                self.assertNotIn("synthetic-secret", (Path(env["HOME"]) / "gemma4.json").read_text())
+
+    def test_mcp_server_flags_and_denylist(self):
+        for args in [["--serve", "--no-mcp"], ["--serve", "--mcp-config", "missing"],
+                     ["--connect", "--mcp-config", "missing", "--no-mcp"]]:
+            p = subprocess.run([sys.executable, "-I", ROOT / "launch.py", *args],
+                               env={}, capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn(b"--serve" if "--serve" in args else b"--no-mcp", p.stderr.splitlines()[-1])
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "config.json"
+            config.write_text(json.dumps({"mcp_servers": {"docs": {
+                "command": "/bin/test", "enabled_tools": ["read", "write"], "disabled_tools": ["write"]
+            }}}))
+            settings, variables = launch.read_mcp(config)
+            self.assertEqual(variables, {})
+            self.assertIn('tools={"read"={approval_mode="approve"}}', settings[0])
+            self.assertNotIn('"write"={', settings[0])
+
+    def test_invalid_mcp_fails_before_startup(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.json"
+            for bad in ["synthetic-secret", '{"hooks":{}}', '{"mcp_servers":{},"mcp_servers":{}}',
+                        '{"mcp_servers":{"codex_tui":{"command":"/bin/test","enabled_tools":["read"]}}}',
+                        *[json.dumps({"mcp_servers": {"docs": {"command": "/bin/test",
+                          "enabled_tools": ["read"], **opts}}}) for opts in [
+                            {"enabled_tools": []}, {"enabled": "false"}, {"env_vars": ["HOME"]},
+                            {"env": {"TOKEN": "synthetic-secret"}}, {"url": "https://invalid"},
+                            {"args": [1]}, {"tool_timeout_sec": -1}]]]:
+                path.write_text(bad)
+                result = subprocess.run([sys.executable, "-I", ROOT / "launch.py", "--connect",
+                                         "--mcp-config", path], env={}, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"Invalid MCP", result.stderr)
+                self.assertNotIn(b"synthetic-secret", result.stderr)
 
     def test_write_flag_is_explicit_and_client_only(self):
         def launch_args(*args):

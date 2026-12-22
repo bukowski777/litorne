@@ -12,6 +12,7 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcp_server  # noqa: E402
 import protocol  # noqa: E402
 
 
@@ -26,6 +27,83 @@ class Witness(http.server.BaseHTTPRequestHandler):
 
 
 class Permissions(protocol.LocalBridge):
+    def test_http_mcp_token_stays_out_of_shell_and_model(self):
+        token = secrets.token_hex(16)
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer " + token:
+                    self.send_error(403)
+                    return
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = json.dumps(mcp_server.reply(message)).encode() if "id" in message else b""
+                self.send_response(200 if data else 202)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as httpd, \
+                tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            config = Path(root) / "mcp.json"
+            config.write_text(json.dumps({"mcp_servers": {"math": {
+                "url": f"http://127.0.0.1:{httpd.server_port}/mcp", "required": True,
+                "bearer_token_env_var": "LITORNE_MCP_TOKEN", "enabled_tools": ["double"]}}}))
+            self.mock.replies = ['<tool_call>{"name":"mcp__math.double","arguments":{"n":3}}</tool_call>',
+                                 '<tool_call>\ntest -z "$LITORNE_MCP_TOKEN" && echo clean\n</tool_call>', "OK"]
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", protocol.ROOT / "launch.py", "--connect", "--mcp-config",
+                     config, "--json", "Test."], cwd=root, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin",
+                                                          "LITORNE_API_KEY": protocol.CLIENT,
+                                                          "LITORNE_MCP_TOKEN": token})
+                self.assertFalse(token.encode() in result.stdout + result.stderr)
+                self.assertFalse(token in str(self.mock.received))
+                self.assertEqual(result.returncode, 0)
+                messages = self.mock.received[-1][2]["messages"]
+                self.assertIn("double=6", messages[-3]["content"])
+                self.assertIn("clean", messages[-1]["content"])
+            finally:
+                httpd.shutdown()
+
+    def test_mcp_clients(self):
+        with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            config = Path(root) / "mcp file.json"
+            server = {"command": sys.executable, "args": ["-I", str(protocol.ROOT / "tests/mcp_server.py")],
+                      "enabled_tools": ["double"], "required": True, "output_token_limit": 512}
+            offline = {"command": "/no/such/executable", "enabled_tools": ["read"]}
+
+            def run(servers, *flags):
+                config.write_text(json.dumps({"mcp_servers": servers}))
+                self.mock.received = []
+                return subprocess.run(
+                    [sys.executable, "-I", protocol.ROOT / "launch.py", "--connect",
+                     "--json", "--mcp-config", config, *flags, "Double 7."],
+                    cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                    env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LITORNE_API_KEY": protocol.CLIENT})
+
+            failure = run({"docs": dict(offline, required=True)})
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertFalse(self.mock.received)
+            self.mock.replies = ['<tool_call>{"name":"mcp__math.double","arguments":{"n":7}}</tool_call>', "OK"]
+            for flags in [[], ["--thinking"], *[["--thinking-budget", str(n)]
+                                               for n in (512, 1024, 2048)], ["--workspace-write"]]:
+                self.mock.reasoning = 2 if any(flag.startswith("--thinking") for flag in flags) else None
+                self.mock.forced = False if "--thinking-budget" in flags else None
+                result = run({"math": server, "offline": offline}, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr[:300])
+                messages = self.mock.received[-1][2]["messages"]
+                self.assertIn("double=14", messages[-1]["content"])
+                self.assertNotIn("mcp__math.hidden", messages[0]["content"])
+            self.mock.replies = ["OK"]
+            self.assertEqual(run({}).returncode, 0)
+            self.assertNotIn("mcp__math", self.mock.received[0][2]["messages"][0]["content"])
+
     def test_fresh_clients_keep_the_same_system_prefix(self):
         with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
             project = Path(root) / "project"

@@ -23,11 +23,26 @@ Build the release binary and [prepare Fieldfare](setup.md). From a normal macOS 
 )
 ```
 
+To compare one or more MCP servers, pass `--mcp-config /absolute/path/to/mcp.json` to the benchmark. Use the same engine, workload, permissions and warm-up for each configuration. Collect the three rates and their median, input, cached and output tokens. Startup and discovery are part of each client turn. A new catalog can invalidate the cached prefix. Keep the 50 tokens/s threshold for this code task. Measure actual MCP calls separately because server and result processing times vary.
+
 To measure the write-enabled profile, replace the last command inside the subshell with `/usr/bin/python3 -I tests/benchmark.py --workspace-write`. Both profiles use the same task and leave the input file unchanged. To test a real write separately, stop the shared server and run `/usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare --workspace-write`. It verifies a copy of a random value on disk in a temporary project.
 
 One arithmetic request warms the server. Three fresh Codex clients each read a file through `exec_command` and generate a Python module and tests from the same French prompt. The benchmark verifies one successful file read, a completed turn and the presence of `def `, `unittest` and `Decimal`. It never runs generated code. These checks do not establish that the generated program is correct.
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
+
+## Optional MCP on a 32 GB M5
+
+On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the existing 4-bit Gemma and DFlash engine on macOS 27.3. A local timer captured Codex events through stdout closure, using the benchmark workload and success checks. Each row has its own arithmetic warm-up and three fresh read-only clients. The three candidate rows shared a running engine.
+
+| Configuration | Three turns (tokens/s) | Median | Median input / cached tokens |
+| --- | --- | ---: | ---: |
+| v0.3.0 without MCP | 75.56, 78.91, 77.34 | 77.34 | 3,992 / 3,758 |
+| v0.4.0 candidate without MCP | 78.83, 77.02, 78.15 | 78.15 | 4,048 / 3,812 |
+| One server, eight tools | 60.05, 63.78, 68.05 | 63.78 | 16,663 / 16,427 |
+| Two servers, nine tools | 64.61, 73.55, 65.25 | 65.25 | 16,760 / 16,526 |
+
+The MCP tools were available but the task only called the shell. The larger catalog increased the context even with a warm cache. Client startup through the turn-start event took a median 0.25 s without MCP and 0.81 s with both servers. Output length and background load varied. Three samples cannot establish a speedup from adding a second server. The candidate measurements preceded final fixes to numeric equality and disabled tool handling, the exclusion of internal thread tools and a short list of callable servers added to the prompt.
 
 ## v0.3.0: task success
 

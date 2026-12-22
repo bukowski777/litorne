@@ -30,8 +30,10 @@ def measure(log, seconds):
             "answer_sha256": hashlib.sha256(messages[-1].encode()).hexdigest()}
 
 
-def run(work, prompt, workspace_write):
+def run(work, prompt, workspace_write, mcp_config=None):
     flags = ["--workspace-write"] if workspace_write else []
+    if mcp_config:
+        flags += ["--mcp-config", mcp_config]
     start = perf_counter()
     proc = subprocess.Popen([ROOT / "launch.py", "--connect", *flags, "--json", prompt], cwd=work,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -52,14 +54,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--workspace-write", action="store_true",
                         help="Use the write-enabled client with the same read-only workload")
+    parser.add_argument("--mcp-config", type=Path, help="Trusted MCP JSON for every client")
     args = parser.parse_args()
     if not os.environ.get("LITORNE_API_KEY"):
         raise ValueError("Set LITORNE_API_KEY and start the server with --serve.")
+    mcp = args.mcp_config.resolve() if args.mcp_config else None
     prompt = (ROOT / "tests/workload.txt").read_text().strip()
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as work:
         (Path(work) / "question.txt").write_text(prompt)
-        run(work, "Réponds uniquement par le résultat de 37 × 19 − 14. Aucun outil.", args.workspace_write)
-        results = [measure(*run(work, TASK, args.workspace_write)) for _ in range(3)]
+        run(work, "Réponds uniquement par le résultat de 37 × 19 − 14. Aucun outil.", args.workspace_write, mcp)
+        results = [measure(*run(work, TASK, args.workspace_write, mcp)) for _ in range(3)]
     speed = median(row["tps_with_cli_and_tools"] for row in results)
     print(json.dumps({"runs": results, "median_e2e_tps": speed, "target_tps": 50,
                       "workspace_write": args.workspace_write, "passed": speed >= 50}, indent=2))

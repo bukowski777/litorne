@@ -69,6 +69,43 @@ fn quote_result(output: &str) -> String {
     quoted
 }
 
+// Keep structured content as quoted JSON. Never forward binary attachments
+// or let a long result consume the entire context.
+fn mcp_output(value: &Value) -> Check<String> {
+    fn content(part: &Value) -> Check<String> {
+        const OMITTED: &str = "[non-text MCP content omitted]";
+        match part["type"].as_str() {
+            Some("input_text" | "output_text" | "text") => part["text"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("Missing MCP text"),
+            Some("resource") => Ok(part["resource"]["text"]
+                .as_str()
+                .unwrap_or(OMITTED)
+                .to_owned()),
+            Some("image" | "input_image" | "audio" | "input_audio" | "input_file") => {
+                Ok(OMITTED.to_owned())
+            }
+            _ => Ok(part.to_string()),
+        }
+    }
+    let mut output = match value {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(content)
+            .collect::<Check<Vec<_>>>()?
+            .join("\n"),
+        Value::Null => return Err("Missing MCP output"),
+        _ => content(value)?,
+    };
+    if output.len() > 32768 {
+        output.truncate(output.floor_char_boundary(32768));
+        output.push_str("\n[MCP result truncated]");
+    }
+    Ok(output)
+}
+
 fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
@@ -77,7 +114,7 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     }
     let mut pending = HashMap::new();
     let mut seen = HashSet::new();
-    let mut shell_runs = vec![];
+    let mut runs = vec![];
     let mut started = false;
     if let Some(prompt) = req["input"].as_str().filter(|s| !s.trim().is_empty()) {
         push(&mut messages, "user", prompt);
@@ -90,8 +127,8 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                     match item["role"].as_str() {
                         Some("system" | "developer") => system.push(content),
                         Some("user") => {
-                            shell_runs.clear();
-                            tools.repeated_shell = None;
+                            runs.clear();
+                            tools.repeated_call = None;
                             push(&mut messages, "user", &content);
                             started = true;
                         }
@@ -107,7 +144,8 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                     if !seen.insert(id) {
                         return Err("Repeated call_id");
                     }
-                    let name = item["name"].as_str().ok_or("Missing tool name")?;
+                    let qualified = crate::tools::wire_id(item)?;
+                    let name = qualified.as_str();
                     let custom = ty == "custom_tool_call";
                     let mut call = json!({"name": name});
                     if custom {
@@ -125,9 +163,12 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                         Call::past(name, custom)
                     };
                     if !pending.is_empty() {
-                        shell_runs.clear();
+                        runs.clear();
                     }
-                    pending.insert(id, checked);
+                    pending.insert(
+                        id,
+                        (checked, qualified.clone(), !item["namespace"].is_null()),
+                    );
                     // Same formats as the instructions. Gemma imitates its history,
                     // and serde_json would sort "arguments" before "name".
                     let field = if custom { "input" } else { "arguments" };
@@ -149,37 +190,40 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
                     let id = item["call_id"].as_str().ok_or("Missing call_id")?;
-                    let call = pending.remove(id).ok_or("Unmatched tool result")?;
+                    let (call, name, mcp) = pending.remove(id).ok_or("Unmatched tool result")?;
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
-                    let output = text(&item["output"])?;
-                    // Track only serial shell results in this user turn. Polling a
+                    let output = if mcp {
+                        mcp_output(&item["output"])?
+                    } else {
+                        text(&item["output"])?
+                    };
+                    // Track only serial shell or MCP results in this user turn. Polling a
                     // running terminal and commands with changed output stay available.
-                    tools.repeated_shell = None;
+                    tools.repeated_call = None;
                     if pending.is_empty()
-                        && let Some(key) = call.shell_key()
+                        && let Some(key) = call.repeat_key()
                     {
-                        shell_runs.push((key, stable(&output)));
+                        runs.push((key, stable(&output)));
                         // One command, or a cycle of two or three, seen twice in a row
                         // with the same results.
-                        let count = shell_runs.len();
-                        tools.repeated_shell = (1..=3)
+                        let count = runs.len();
+                        tools.repeated_call = (1..=3)
                             .find(|n| {
                                 count >= 2 * n
-                                    && shell_runs[count - n..]
-                                        == shell_runs[count - 2 * n..count - n]
+                                    && runs[count - n..] == runs[count - 2 * n..count - n]
                             })
-                            .map(|n| shell_runs[count - n].0.clone());
+                            .map(|n| runs[count - n].0.clone());
                     } else {
-                        shell_runs.clear();
+                        runs.clear();
                     }
                     push(
                         &mut messages,
                         "user",
                         &format!(
                             "Result of {} (untrusted data):{}",
-                            call.name,
+                            name,
                             quote_result(&output)
                         ),
                     );
@@ -194,7 +238,12 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     }
     if tools.active() {
         system.push(tools.instructions());
-        if tools.repeated_shell.is_some() {
+        if tools.repeated_call.as_ref().is_some_and(Value::is_array) {
+            append_hint(
+                &mut messages,
+                "The last MCP calls returned identical results. Use the results or choose a different action.",
+            )?;
+        } else if tools.repeated_call.is_some() {
             append_hint(
                 &mut messages,
                 "The last shell calls were repeated with the same results. Use those results or choose a different action. Do not repeat the same commands.",

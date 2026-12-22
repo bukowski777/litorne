@@ -360,6 +360,9 @@ impl Events {
         let iid = id(prefix);
         let mut item = json!({"type":ty, "id":iid, "name":call.name, "call_id":id("call"),
             "status":"in_progress", (key):""});
+        if let Some(ns) = &call.namespace {
+            item["namespace"] = ns.clone().into();
+        }
         self.emit(
             "response.output_item.added",
             json!({"output_index":index,"item":item}),
@@ -370,11 +373,11 @@ impl Events {
             json!({"output_index":index,"item_id":iid,"delta":call.data}),
         )
         .await?;
-        self.emit(
-            done,
-            json!({"output_index":index,"item_id":iid,"name":call.name,(key):call.data}),
-        )
-        .await?;
+        let mut args = json!({"output_index":index,"item_id":iid,"name":call.name,(key):call.data});
+        if let Some(ns) = call.namespace {
+            args["namespace"] = ns.into();
+        }
+        self.emit(done, args).await?;
         item["status"] = "completed".into();
         item[key] = call.data.into();
         Ok(item)

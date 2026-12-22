@@ -2,7 +2,7 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, avec un chevron sur l’aile et trois taches reliées sur le poitrail">
 </p>
 
-<h1 align="center">Litorne v0.3.0</h1>
+<h1 align="center">Litorne v0.4.0</h1>
 
 <p align="center"><strong>Utilisez Gemma 4 26B-A4B Instruct en 4 bits dans Codex CLI sur un Mac Apple Silicon.</strong></p>
 
@@ -26,6 +26,10 @@
 
 ## Performances dans Codex sur Apple M5
 
+**MCP en option dans la v0.4.0.** Sur un M5 de 32 Go, le [test de code à chaud](docs/benchmark.md#optional-mcp-on-a-32-gb-m5) atteint 78,15 tokens/s sans MCP, 63,78 avec huit outils et 65,25 avec neuf outils répartis sur deux serveurs. [Choisissez les outils à activer](#utiliser-des-outils-mcp) pour chaque session.
+
+### Résultats antérieurs de la v0.3.0
+
 **Neuf tâches réussies de plus sur 24, avec le même moteur.** Les [essais sur M5 Pro de 24 Go](docs/benchmark.md#v030-task-success) vérifient les fichiers produits, par exemple après la correction d’un calcul de prix, l’ajout de tests ou la modification d’un SVG.
 
 | Un passage par version | Avant (`fb62154`) | v0.3.0 avant revue |
@@ -39,7 +43,7 @@
 
 ## Démarrage
 
-Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Si vous avez déjà extrait les sources de la v0.3.0, exécutez uniquement la dernière commande dans le dossier extrait.
+Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Si vous avez déjà extrait les sources de la v0.4.0, exécutez uniquement la dernière commande dans le dossier extrait.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -62,6 +66,12 @@ cd /chemin/vers/le/projet
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
 
+## Utiliser des outils MCP
+
+Ajoutez `--mcp-config "$HOME/.config/litorne/mcp.json"` au lancement du client ou à `--connect`. [Configurez les serveurs de confiance](docs/setup.md#connect-mcp-tools) et vérifiez la liste avec `/mcp verbose`. Chaque outil autorisé peut agir sans confirmation, même en dehors du bac à sable des commandes. Sans cette option ou avec `--no-mcp`, MCP reste désactivé.
+
+Codex peut aussi afficher `codex_tui` dans `/mcp`, même avec `--no-mcp`. Ce serveur interne gère les conversations. Litorne masque ses outils à Gemma.
+
 ## Réutiliser le cache KV
 
 Démarrez un [serveur local avec `--serve`](docs/api.md), puis utilisez `--connect` depuis le même projet avec les mêmes permissions. Chaque client reçoit un dossier vide au même emplacement. Le début du prompt reste stable et Fieldfare peut réutiliser les calculs précédents. Une session concurrente reçoit un chemin distinct. Un lancement autonome démarre son propre moteur.
@@ -70,7 +80,7 @@ Si vous avez déjà compilé le [profil M5](optimizations/README.md) pour la v0.
 
 ## Activer Thinking à la demande
 
-Pour utiliser Thinking avec Litorne v0.3.0, compilez le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
+Pour utiliser Thinking avec Litorne v0.4.0, compilez le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
 
 Depuis le dossier de Litorne, ajoutez `--thinking` pour une session interactive ou pour une seule question.
 
