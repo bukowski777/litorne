@@ -62,6 +62,10 @@ cd /path/to/your/project
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
 
+## Use MCP tools
+
+Pass `--mcp-config "$HOME/.config/litorne/mcp.json"` to a client or to `--connect`. [Configure trusted servers](docs/setup.md#connect-mcp-tools) and check `/mcp verbose`. Each listed tool can run without confirmation, even outside the command sandbox. Omit the option or use `--no-mcp` to keep MCP off.
+
 ## Reuse the KV cache
 
 Start a [local server with `--serve`](docs/api.md), then use `--connect` from the same project with the same permissions. Each client gets a fresh empty directory at the same path. This keeps the beginning of the prompt stable so Fieldfare can reuse earlier computations. Concurrent clients get separate paths. Standalone launches start their own engine.

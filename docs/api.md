@@ -88,6 +88,14 @@ A client can declare a function with a JSON object schema. The snippet below use
 }
 ```
 
+### MCP functions
+
+Codex owns transport, authentication, discovery, authorization and execution. Each request carries its own catalog. The bridge accepts functions inside declared `namespace` entries named `mcp__SERVER`. Other managed namespaces stay hidden. The server suffix uses 1–64 ASCII letters, digits, underscores or hyphens. [MCP names](https://modelcontextprotocol.io/specification/latest/server/tools#tool-names) may also contain dots and run to 128 characters. The existing limit of 128 entries also applies to the combined function and custom tool catalog.
+
+The model sees `mcp__documentation.search.v2`. The bridge looks up that exact identifier and emits a `function_call` with separate `namespace: "mcp__documentation"` and `name: "search.v2"`. Use these two fields for a named function selector and replay the returned item unchanged. Supply the actual result or error in a `function_call_output` with the matching `call_id`. Results are quoted as untrusted user data. Structured values are rendered as JSON, unsupported media parts are marked as omitted and text after 32 KiB is replaced with a truncation notice. The serial repetition guard also covers MCP functions, distinguishing servers and arguments.
+
+The model receives compact JSON with blank description lines and schema titles and examples removed. Trailing paragraphs shared verbatim by every enabled function on a server can appear once for that server. Validation uses the original schema. The bridge requires object parameters and supports properties, required fields, additional properties, arrays and items, types including nullable unions, enums, constants, numeric minima and maxima, string and array length bounds, `anyOf`, `oneOf`, `allOf` and acyclic local `#/$defs/NAME` references. Defaults are annotations and never fill in arguments. Validation has a depth limit of 16, up to 32 alternatives per combinator and 4096 schema visits per check. Remote or file references, `pattern` and unknown keywords exclude the affected MCP function. The prompt identifies incompatible functions when other tools remain. A required unavailable selection fails. Server readiness and schema compatibility are separate checks. Numeric comparisons use signed or unsigned 64-bit integers and double precision for floating-point JSON numbers. Use strings when exact decimal digits matter.
+
 ### Raw shell commands
 
 Gemma often forgets to escape long commands inside JSON. When `exec_command` or `shell_command` is available, the instructions ask for the command as is:
@@ -130,4 +138,4 @@ On confirmation, the response contains the introductory message at output index 
 
 Gemma can emit a standalone block starting with `<tool_call{` instead of `<tool_call>{`. The bridge holds that candidate back, checks its JSON, closing tag, declared tool and permissions, then requests one independent confirmation from the original history. Only a correctly formatted standalone call matching the validated candidate can reach the client. A second malformed block or different arguments fail the response. The confirmed call appears once at index 0. Both generations share the same token budget and count toward usage. With `tool_choice: "none"`, the text stays literal.
 
-The schema subset covers properties, required fields, additional properties, types, enums, constants, numeric bounds and lengths. References and schema composition are unsupported. Custom grammars remain the caller's responsibility. The [HTTP tests](../tests/protocol.py) demonstrate a full call and result exchange, invalid arguments and interrupted streams.
+Custom grammars remain the caller's responsibility. The [HTTP tests](../tests/protocol.py) demonstrate a full call and result exchange, invalid arguments and interrupted streams.

@@ -17,6 +17,14 @@ The launcher generates distinct credentials for the engine and the client. A use
 
 Successive `--connect` clients can use the same path for a fresh temporary home. The path depends on a random bridge instance ID, the project directory and the permission mode. Each client must create its directory exclusively with mode 0700. After the client exits, the launcher moves the directory into its own scratch space for cleanup. A concurrent client, an occupied path (including a symlink), an older bridge or a shared temporary root causes a fallback to a random home. A forced termination can leave an occupied path. Restarting the bridge changes the scope without adopting or deleting the old directory.
 
+## MCP permissions
+
+MCP is opt-in per client. The launcher marks the workspace untrusted in the temporary Codex profile so that a project configuration cannot add servers when the interactive client starts. Treat the [configuration](docs/setup.md#connect-mcp-tools) as executable code. Keep it outside any workspace the model can modify. Both interactive and one-shot clients keep `approval_policy="never"`. The launcher sets native `approval_mode="approve"` only for explicitly allowed tools after exclusions. Server annotations do not confer permission. Only enable operations you would allow to run unattended, including repeated calls prompted by untrusted content.
+
+The command sandbox and its network restrictions apply to shell commands. They do **not** confine STDIO servers or HTTP services. A local executable can read and modify files or use the network under your account. A remote endpoint receives tool arguments and authentication material. Even with local inference, the model may include project data in those arguments. Use separate low-privilege accounts and enforce restrictions at the server. Never depend on a read-only annotation or on prompt instructions for access control.
+
+Use environment references for credentials. Their values enter the Codex process and are excluded from its shell environment. Trust every server and the local account. Neither the bridge nor the launcher can prevent an authorized service from returning secrets in descriptions, error messages or results. Codex displays tool traffic, including in JSON output. Treat transcripts as sensitive.
+
 ## Logs
 
 No log is written by default. `--log DIR` appends to `bridge.log`, created with mode 0600. A missing `DIR` is created with mode 0700. The bridge records one JSON line per request with times, token counts and fixed error labels, never prompts, tool arguments, results or answers. The launcher discards raw engine stderr because it can include request data.

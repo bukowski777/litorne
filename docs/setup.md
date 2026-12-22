@@ -53,6 +53,33 @@ To work in a different directory, use absolute paths for both the launcher and t
 
 The launcher reads the Apple chip name for the temporary model catalog. If it cannot identify the chip, the catalog says *Apple Silicon*. The model family, quantization and use of DFlash come from the reference profile. Edit [gemma4.json](../gemma4.json) if your setup differs. Restart Codex to reload the profile.
 
+## Connect MCP tools
+
+Use Codex CLI 0.179.0 for the tested behavior. Start with the [example](../examples/mcp.json). Keep your copy outside the workspace at a path you control. Review the executable, its arguments and every tool before enabling it. An MCP server can act with your account's permissions even in a read-only session.
+
+For a first test, run this from the checkout with a shared engine already running and its client key in the environment. The fixture uses only the Python standard library.
+
+```sh
+config="$(mktemp)"
+/usr/bin/python3 -I -c '
+import json, pathlib
+print(json.dumps({"mcp_servers": {"math": {
+    "command": "/usr/bin/python3",
+    "args": ["-I", str(pathlib.Path("tests/mcp_server.py").resolve())],
+    "required": True, "enabled_tools": ["double"]
+}}}))' > "$config"
+./launch.py --connect --mcp-config "$config" --json 'Use double to double 7.'
+```
+
+Look for a completed `mcp_tool_call` for `math` and a result containing `double=14`. In an interactive session, open `/mcp verbose` to check the connected servers and the actual tool list. A model's answer alone cannot establish that a call ran.
+
+- Pass `--mcp-config PATH` on each client, including standalone launches. Neither the personal file nor the global Codex configuration is imported automatically. Omitting the flag or specifying `--no-mcp` leaves MCP off. The two flags are mutually exclusive and apply only to clients.
+- Use a UTF-8 JSON object with one `mcp_servers` map (64 KiB, up to 32 servers). Python 3.9 can read it without a TOML package. The launcher validates a subset of [Codex settings](https://developers.openai.com/codex/mcp/) and supplies native CLI overrides to the isolated client, including under `exec --ignore-user-config`. Other settings and duplicate keys are errors.
+- For STDIO use an absolute `command`, optional string array `args` and optional `env_vars` such as `["LITORNE_MCP_DOCS_TOKEN"]`. For Streamable HTTP use `url` with HTTPS or loopback HTTP. Omit credentials, query and fragment. For bearer authentication use `"bearer_token_env_var": "LITORNE_MCP_DOCS_TOKEN"`. Supply the value separately in the launching environment. Only explicitly named, nonempty variables with the `LITORNE_MCP_` prefix and uppercase ASCII letters, digits or underscores are forwarded. Never put secrets in arguments, URLs or the file.
+- Every enabled server needs a nonempty `enabled_tools` list. Optional `disabled_tools` takes precedence. **Listing a tool grants permission to run it without asking**, even when it can write or send data elsewhere. Use narrowly scoped server credentials and check the [security boundaries](../SECURITY.md). Set `enabled` to false to skip a server.
+- Use `required: true` to stop startup on connection failure. Optional servers may be absent from the first request. Set `startup_timeout_sec` and `tool_timeout_sec` to positive whole seconds. The optional `output_token_limit` becomes a Codex per-tool setting for all approved tools on that server. These integers are capped at 32768. The bridge also truncates large results [during replay](api.md#mcp-functions).
+- If a tool is missing, check the exact case of its name, the server command, the allowlist and any required environment variables. A connected server can still advertise incompatible schemas. Reduce the list first if a long catalog crowds out conversation history.
+
 ## Choose what Codex can change
 
 | Client invocation | Project access |

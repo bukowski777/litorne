@@ -169,7 +169,97 @@ def client_home(stack, session, workspace_write):
     return home
 
 
-def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=None, budget=None):
+def read_mcp(path):
+    """Translate a closed subset of Codex MCP settings to native -c overrides."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+
+    try:
+        if not path.is_file():
+            raise ValueError
+        with path.open("rb") as source:
+            data = source.read(65537)
+        if len(data) > 65536:
+            raise ValueError
+        config = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        if not isinstance(config, dict) or set(config) != {"mcp_servers"}:
+            raise ValueError
+        servers = config["mcp_servers"]
+        if not isinstance(servers, dict) or len(servers) > 32:
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Invalid MCP file. Use a JSON object with only mcp_servers (64 KiB max).") from None
+
+    def string(value):
+        return isinstance(value, str) and value.isprintable()
+
+    settings, variables = [], {}
+    count = 0
+    for index, (name, server) in enumerate(servers.items(), 1):
+        def require(condition, hint):
+            if not condition:
+                raise ValueError(f"Invalid MCP server #{index}. {hint}")
+
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name), "Check the server name.")
+        require(isinstance(server, dict), "Expected an object.")
+        common = {"enabled", "required", "enabled_tools", "disabled_tools", "startup_timeout_sec",
+                  "tool_timeout_sec", "output_token_limit"}
+        stdio = "command" in server
+        transport = {"command", "args", "env_vars"} if stdio else {"url", "bearer_token_env_var"}
+        require(server.keys() <= common | transport, "Unknown option or mixed transports.")
+        for flag in ("enabled", "required"):
+            require(isinstance(server.get(flag, True), bool), "Use booleans for enabled and required.")
+        if stdio:
+            command = server["command"]
+            require(string(command) and command.startswith("/"), "Use an absolute command path.")
+        else:
+            url = server.get("url")
+            require(string(url) and re.fullmatch(
+                r"(?:https://[a-zA-Z0-9.-]+|http://(?:localhost|127\.0\.0\.1|\[::1\]))"
+                r"(?::[0-9]{1,5})?(?:/[^\s?#]*)?", url),
+                "Use HTTPS or loopback HTTP without credentials, query or fragment.")
+            port = url.split("://")[1].split("/")[0].split("]")[-1].partition(":")[2]
+            require(not port or 0 < int(port) <= 65535, "Invalid port.")
+        for key in ("args", "env_vars", "enabled_tools", "disabled_tools"):
+            values = server.get(key, [])
+            require(isinstance(values, list) and all(map(string, values)), "Use an array of strings for " + key)
+            if key.endswith("_tools"):
+                require(all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", v) for v in values), "Invalid tool name.")
+        for key in ("startup_timeout_sec", "tool_timeout_sec", "output_token_limit"):
+            require(type(server.get(key, 1)) is int and 1 <= server.get(key, 1) <= 32768,
+                    "Use a positive integer up to 32768 for " + key)
+        if not server.get("enabled", True):
+            continue
+        allowed = sorted(set(server.get("enabled_tools", [])) - set(server.get("disabled_tools", [])))
+        require(allowed, "List trusted tools in enabled_tools.")
+        count += len(allowed)
+        require(count <= 128, "Allow at most 128 tools across all servers.")
+        names = server.get("env_vars", [])
+        if "bearer_token_env_var" in server:
+            names = [server["bearer_token_env_var"]]
+        for var in names:
+            require(string(var) and re.fullmatch("LITORNE_MCP_[A-Z0-9_]+", var) and os.environ.get(var),
+                    "Set each named LITORNE_MCP_* variable before launch.")
+            variables[var] = os.environ[var]
+        # Never pass environment values on the command line. Keys are fixed
+        # and JSON strings here are a subset of TOML basic strings.
+        fields = [k + "=" + json.dumps(v, ensure_ascii=False) for k, v in server.items()
+                  if k != "output_token_limit"]
+        # approval_policy=never cannot prompt. Authorize exactly the user's
+        # allowlist, regardless of the server's self-reported annotations.
+        policy = 'approval_mode="approve"'
+        if "output_token_limit" in server:
+            policy += ",output_token_limit=" + str(server["output_token_limit"])
+        fields.append("tools={" + ",".join(
+            json.dumps(tool) + "={" + policy + "}" for tool in allowed) + "}")
+        settings.append("mcp_servers." + name + "={" + ",".join(fields) + "}")
+    return settings, variables
+
+
+def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=None, budget=None,
+        mcp=None):
     home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
@@ -198,7 +288,10 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}'
         + (f',{json.dumps(str(home / "scratch"))}="write"' if workspace_write else "") + "}"
     )
-    settings = []
+    settings, variables = mcp or ([], {})
+    settings = list(settings)
+    env.update(variables)
+    excluded = [API_KEY, ENGINE_KEY, *variables]
     if workspace_write:
         # zsh stores here-documents in a file. Other temporary directories stay read-only.
         (home / "scratch").mkdir(mode=0o700)
@@ -208,6 +301,9 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         cmd += ["--disable", feature]
     for config in [
         *settings,
+        # Trusting a project in the TUI can otherwise merge its MCP servers
+        # with ours, even if HOME and CODEX_HOME were initially empty.
+        'projects={' + json.dumps(str(Path.cwd()), ensure_ascii=False) + '={trust_level="untrusted"}}',
         f'default_permissions="{profile}"',
         f"permissions.{profile}.filesystem=" + filesystem,
         f"permissions.{profile}.network.enabled=false",
@@ -215,7 +311,7 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
         'shell_environment_policy.inherit="core"', "allow_login_shell=false",
-        'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
+        'shell_environment_policy.exclude=' + json.dumps(excluded, separators=(",", ":")),
         "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
         'model_providers.litorne={name="Litorne",base_url='
@@ -234,6 +330,10 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--backend", type=Path, help="Trusted Fieldfare launcher accepting --serve")
+    mcp = parser.add_mutually_exclusive_group()
+    mcp.add_argument("--mcp-config", type=Path, metavar="PATH",
+                     help="Authorize listed MCP tools for this client (trusted JSON file)")
+    mcp.add_argument("--no-mcp", action="store_true", help="Run without MCP servers (default)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--serve", action="store_true", help="Serve only, requires LITORNE_API_KEY")
     mode.add_argument("--connect", action="store_true", help="Use an already running local --serve instance")
@@ -249,6 +349,12 @@ def main():
     parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
     parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
     args = parser.parse_args()
+    if args.serve and (args.mcp_config or args.no_mcp):
+        parser.error("MCP settings apply to a client, not --serve")
+    try:
+        mcp = read_mcp(args.mcp_config) if args.mcp_config else None
+    except ValueError as error:
+        parser.error(str(error))
     if args.workspace_write:
         if args.serve:
             parser.error("--workspace-write applies to a client, not --serve")
@@ -281,7 +387,8 @@ def main():
         if args.workspace_write:
             print(f"workspace-write · {Path.cwd()}", file=sys.stderr, flush=True)
         client = None if args.serve else cli(
-            stack, key, args.prompt, args.json, args.workspace_write, args.thinking, session, args.thinking_budget
+            stack, key, args.prompt, args.json, args.workspace_write, args.thinking, session,
+            args.thinking_budget, mcp
         )
         while all(proc.poll() is None for proc in services):
             if client is not None:
