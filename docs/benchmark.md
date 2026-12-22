@@ -46,6 +46,8 @@ Each column is a single pass. The previous build, which differs only in its retr
 
 Thinking capped at 512 tokens passed 19 tasks on that previous build, took 634 s, and the engine rejected three replies with a malformed thinking channel. It stays off by default. A cold prompt of 32,760 tokens took 44.5 s to ingest.
 
+On AC power, `tests/benchmark.py` measured a median of 120.5 tok/s in the read-only profile and 122.5 tok/s with `--workspace-write`. The baseline measured 132.7 tok/s read-only earlier that day, under a different load.
+
 ## v0.2.1 experimental
 
 The v0.2.1 launcher keeps the path in Codex's system message stable for successive connections to one bridge in the same project and permission mode. Each client starts with an empty directory. Fieldfare still checks the exact token prefix and its retained context. A different project, a change to the conversation or a long response can reduce reuse.
