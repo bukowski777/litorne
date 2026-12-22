@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,22 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import launch  # noqa: E402
+
+
+class ServiceLog(unittest.TestCase):
+    def test_private_append_only_file_and_no_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "logs"
+            for text in (b"a", b"b"):
+                with ExitStack() as stack:
+                    os.write(launch.open_log(stack, folder, "engine.log"), text)
+            file = folder / "engine.log"
+            self.assertEqual(file.read_bytes(), b"ab")
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            (folder / "bridge.log").symlink_to(file)
+            with ExitStack() as stack, self.assertRaises(OSError):
+                launch.open_log(stack, folder, "bridge.log")
+            self.assertEqual(launch.open_log(None, None, "engine.log"), subprocess.DEVNULL)
 
 
 class ClientHome(unittest.TestCase):

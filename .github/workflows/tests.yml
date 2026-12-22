@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  model-free:
+    # The launcher and the bridge profile need macOS sandbox-exec.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: /usr/bin/python3 -I tests/profile.py
+      - run: /usr/bin/python3 -I tests/backend.py
+      - run: /usr/bin/python3 -I tests/optimizations.py
+      - run: /usr/bin/python3 -I tests/protocol.py

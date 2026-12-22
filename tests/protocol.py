@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -87,8 +88,10 @@ class LocalBridge(unittest.TestCase):
         threading.Thread(target=cls.mock.serve_forever, daemon=True).start()
         cls.addClassCleanup(cls.mock.shutdown)
         binary = ROOT / "target/release/litorne"
-        cls.proc = subprocess.Popen([binary], env={"LITORNE_API_KEY": CLIENT,
-                                                    "ANE_FIELDFARE_API_KEY": BACKEND})
+        cls.log = tempfile.TemporaryFile("w+")
+        cls.addClassCleanup(cls.log.close)
+        cls.proc = subprocess.Popen([binary], stderr=cls.log, env={"LITORNE_API_KEY": CLIENT,
+                                                                   "ANE_FIELDFARE_API_KEY": BACKEND})
         cls.addClassCleanup(cls.stop)
         for _ in range(100):
             if cls.proc.poll() is not None:
@@ -133,6 +136,25 @@ class TestBridge(LocalBridge):
         self.assertEqual(request(None, {}, "/v1/models")[0], 401)
         self.assertEqual(request(None, AUTH, "/v1/models")[0], 200)
         self.assertEqual(len(self.mock.received), 0)
+
+    def test_log_counts_passes_and_retries_without_any_content(self):
+        secret = "contenu-prive-" + secrets.token_hex(8)
+        start = self.log.seek(0, os.SEEK_END)
+        wrong = CALL.replace('"n":3', f'"n":"{secret}"')
+        for replies in ([secret], [MIXED, CALL], [wrong, CALL], [wrong, wrong]):
+            self.mock.replies, self.mock.received = replies, []
+            request(body(input=secret, tools=[TOOL]))
+        request(body(input=secret, previous_response_id=secret))
+        self.log.seek(start)
+        raw = self.log.read()
+        self.assertNotIn(secret, raw)
+        self.assertNotIn("lookup", raw)
+        lines = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual([(len(e["passes"]), e["retry"], e["error"] is None) for e in lines],
+                         [(1, None, True), (2, "confirm", True), (2, "repair", True),
+                          (2, "repair", False), (0, None, False)])
+        self.assertEqual(lines[2]["problem"], "Expected an integer argument.")
+        self.assertEqual(lines[0]["passes"][0]["predicted_n"], 4)
 
     def test_connect_does_not_start_a_model_or_accept_an_invalid_key(self):
         for value in ["", secrets.token_hex(32)]:
