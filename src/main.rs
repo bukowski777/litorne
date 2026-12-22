@@ -20,7 +20,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use request::MODEL;
 use serde_json::{Value, json};
-use std::{convert::Infallible, env, process::ExitCode, sync::Arc};
+use std::{convert::Infallible, env, process::ExitCode, sync::Arc, time::Instant};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
@@ -137,9 +137,13 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
         return error(S::BAD_REQUEST, "Invalid JSON");
     };
+    let begin = Instant::now();
     let plan = match request::translate(&data, thinking.budget()) {
         Ok(plan) => plan,
-        Err(msg) => return error(S::BAD_REQUEST, msg),
+        Err(msg) => {
+            Events::new(Default::default(), None).log(begin, thinking.label(), Some(msg));
+            return error(S::BAD_REQUEST, msg);
+        }
     };
     let Ok(permit) = local.slot.clone().try_acquire_owned() else {
         return error(S::TOO_MANY_REQUESTS, "Model busy");
@@ -147,31 +151,38 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     if !plan.stream {
         let _guard = permit;
         let mut events = Events::new(plan.tools, None);
-        return match timeout(
+        let result = timeout(
             GENERATION_LIMIT,
             backend::generate(&local.upstream, plan.body, &mut events, thinking),
         )
-        .await
-        {
-            Ok(Ok(obj)) => reply(S::OK, obj),
-            Ok(Err(msg)) => error(S::BAD_GATEWAY, msg),
-            Err(_) => error(S::GATEWAY_TIMEOUT, "Model timeout"),
+        .await;
+        let (failure, answer) = match result {
+            Ok(Ok(obj)) => (None, reply(S::OK, obj)),
+            Ok(Err(msg)) => (Some(msg), error(S::BAD_GATEWAY, msg)),
+            Err(_) => (
+                Some("Model timeout"),
+                error(S::GATEWAY_TIMEOUT, "Model timeout"),
+            ),
         };
+        events.log(begin, thinking.label(), failure);
+        return answer;
     }
     let (tx, rx) = mpsc::channel::<String>(32);
     tokio::spawn(async move {
         let _guard = permit;
         let mut events = Events::new(plan.tools, Some(tx.clone()));
         let result = tokio::select! {
-            _ = tx.closed() => return,
+            _ = tx.closed() => Ok(Err("Client disconnected")),
             r = timeout(GENERATION_LIMIT,
                 backend::generate(&local.upstream, plan.body, &mut events, thinking)) => r,
         };
-        let message = match result {
-            Ok(Ok(_)) => return,
-            Ok(Err(msg)) => msg,
-            Err(_) => "Model timeout",
+        let failure = match result {
+            Ok(Ok(_)) => None,
+            Ok(Err(msg)) => Some(msg),
+            Err(_) => Some("Model timeout"),
         };
+        events.log(begin, thinking.label(), failure);
+        let Some(message) = failure else { return };
         let _ = timeout(Duration::from_secs(2), events.failed(message)).await;
     });
     let stream = stream::unfold(rx, |mut rx| async move {

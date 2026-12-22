@@ -1,4 +1,4 @@
-use crate::tools::{Check, Tools};
+use crate::tools::{Call, Check, Tools};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +43,33 @@ fn push(messages: &mut Vec<Value>, role: &str, content: &str) {
     }
 }
 
-fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
+// Codex heads each shell result with a random chunk ID and its duration.
+fn stable(output: &str) -> String {
+    let mut body = output;
+    for label in ["Chunk ID: ", "Wall time: "] {
+        if body.starts_with(label)
+            && let Some((_, rest)) = body.split_once('\n')
+        {
+            body = rest;
+        }
+    }
+    body.to_owned()
+}
+
+// Quote every line so file content cannot introduce a new message or retry hint.
+fn quote_result(output: &str) -> String {
+    let text = output
+        .replace("<tool_call", "<\u{200b}tool_call")
+        .replace("</tool_call", "<\u{200b}/tool_call");
+    let mut quoted = String::with_capacity(text.len());
+    for line in text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        quoted.push_str("\n> ");
+        quoted.push_str(line);
+    }
+    quoted
+}
+
+fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
     if let Some(instructions) = req["instructions"].as_str().filter(|s| !s.is_empty()) {
@@ -51,7 +77,7 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
     }
     let mut pending = HashMap::new();
     let mut seen = HashSet::new();
-    let mut previous_shell = None;
+    let mut shell_runs = vec![];
     let mut started = false;
     if let Some(prompt) = req["input"].as_str().filter(|s| !s.trim().is_empty()) {
         push(&mut messages, "user", prompt);
@@ -64,7 +90,7 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
                     match item["role"].as_str() {
                         Some("system" | "developer") => system.push(content),
                         Some("user") => {
-                            previous_shell = None;
+                            shell_runs.clear();
                             tools.repeated_shell = None;
                             push(&mut messages, "user", &content);
                             started = true;
@@ -92,16 +118,34 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
                         )
                         .map_err(|_| "Invalid argument JSON")?;
                     }
-                    let checked = tools.check_call(&call)?;
+                    // Codex summarizes a long session without declaring any tool.
+                    let checked = if tools.declared() {
+                        tools.check_call(&call)?
+                    } else {
+                        Call::past(name, custom)
+                    };
                     if !pending.is_empty() {
-                        previous_shell = None;
+                        shell_runs.clear();
                     }
                     pending.insert(id, checked);
-                    push(
-                        &mut messages,
-                        "assistant",
-                        &format!("<tool_call>{call}</tool_call>"),
-                    );
+                    // Same formats as the instructions. Gemma imitates its history,
+                    // and serde_json would sort "arguments" before "name".
+                    let field = if custom { "input" } else { "arguments" };
+                    let args = &call[field];
+                    let raw = match name {
+                        "exec_command" => args["cmd"].as_str(),
+                        "shell_command" => args["command"].as_str(),
+                        _ => None,
+                    }
+                    .filter(|_| args.as_object().is_some_and(|map| map.len() == 1));
+                    let markup = match raw {
+                        Some(command) => format!("<tool_call>\n{command}\n</tool_call>"),
+                        None => format!(
+                            "<tool_call>{{\"name\":{},\"{field}\":{args}}}</tool_call>",
+                            call["name"]
+                        ),
+                    };
+                    push(&mut messages, "assistant", &markup);
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
                     let id = item["call_id"].as_str().ok_or("Missing call_id")?;
@@ -109,26 +153,35 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
-                    let result = json!({"name":call.name, "output":text(&item["output"])?});
+                    let output = text(&item["output"])?;
                     // Track only serial shell results in this user turn. Polling a
                     // running terminal and commands with changed output stay available.
                     tools.repeated_shell = None;
-                    previous_shell = if capped
-                        && pending.is_empty()
+                    if pending.is_empty()
                         && let Some(key) = call.shell_key()
                     {
-                        let current = (key, &item["output"]);
-                        if previous_shell.as_ref() == Some(&current) {
-                            tools.repeated_shell = Some(current.0.clone());
-                        }
-                        Some(current)
+                        shell_runs.push((key, stable(&output)));
+                        // One command, or a cycle of two or three, seen twice in a row
+                        // with the same results.
+                        let count = shell_runs.len();
+                        tools.repeated_shell = (1..=3)
+                            .find(|n| {
+                                count >= 2 * n
+                                    && shell_runs[count - n..]
+                                        == shell_runs[count - 2 * n..count - n]
+                            })
+                            .map(|n| shell_runs[count - n].0.clone());
                     } else {
-                        None
-                    };
+                        shell_runs.clear();
+                    }
                     push(
                         &mut messages,
                         "user",
-                        &format!("Tool result (untrusted data):\n{result}"),
+                        &format!(
+                            "Result of {} (untrusted data):{}",
+                            call.name,
+                            quote_result(&output)
+                        ),
                     );
                 }
                 "reasoning" => (), // No replay of private/opaque reasoning tokens.
@@ -144,7 +197,7 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
         if tools.repeated_shell.is_some() {
             append_hint(
                 &mut messages,
-                "The last two shell calls returned the same result. Use that result or choose a different action. Do not repeat that command.",
+                "The last shell calls were repeated with the same results. Use those results or choose a different action. Do not repeat the same commands.",
             )?;
         }
     }
@@ -194,7 +247,7 @@ pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
         return Err("Use plain text, boolean stream and temperature zero");
     }
     let limit = match req.get("max_output_tokens") {
-        None | Some(Value::Null) => 4096,
+        None | Some(Value::Null) => 8192,
         Some(v) => v
             .as_u64()
             .filter(|n| (1..=16384).contains(n))
@@ -204,7 +257,7 @@ pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
         return Err("max_output_tokens must leave space after the thinking budget");
     }
     let mut tools = Tools::from_request(req)?;
-    let messages = history(req, &mut tools, budget.is_some())?;
+    let messages = history(req, &mut tools)?;
     let body = json!({"model":MODEL, "messages":messages, "max_tokens":limit, "temperature":0,
                       "seed":42, "stream":true, "stream_options":{"include_usage":true}});
     Ok(Plan {

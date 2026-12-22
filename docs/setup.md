@@ -77,6 +77,14 @@ Run these checks from the Litorne checkout in a normal macOS terminal with both 
 
 Omit `--workspace-write` from the second command to test a real read-only turn. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
 
+## Keep logs
+
+```sh
+./launch.py --backend ./examples/fieldfare --log logs
+```
+
+`bridge.log` holds one JSON line per request: total time, each pass with its prefill and decode counters, the retry type and a fixed error label. The launcher discards engine stderr because it can contain request data. `--log` belongs to the launcher that starts the servers, so `--connect` rejects it. See [what the logs contain](../SECURITY.md#logs).
+
 ## Use your own backend
 
 The backend launcher runs with your real `HOME` and normal file and network access until it invokes the sandbox. Review it before use, including any programs it calls. The engine profile covers the server process only.

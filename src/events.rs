@@ -1,12 +1,22 @@
 use crate::request::MODEL;
-use crate::tools::{Call, CallError, Check, OPEN, Tools};
+use crate::tools::{CLOSE, Call, CallError, Check, OPEN, Tools};
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 
 const CALL_LINE: &str = "\n<tool_call";
 const MISSING_DELIMITER: &str = "<tool_call{";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
+
+const COUNTERS: [&str; 6] = [
+    "prompt_n",
+    "cache_n",
+    "prompt_ms",
+    "predicted_n",
+    "predicted_ms",
+    "reasoning_n",
+];
 
 pub enum Retry {
     Confirm(Call),
@@ -44,6 +54,8 @@ pub struct Events {
     retry_counts: Option<Counts>,
     started: bool,
     tools: Tools,
+    passes: Vec<Value>,
+    retry: Option<(&'static str, Option<&'static str>)>,
 }
 
 impl Events {
@@ -58,11 +70,32 @@ impl Events {
             call: None,
             retry_counts: None,
             started: false,
+            passes: vec![],
+            retry: None,
             response: json!({"id":id("resp"), "object":"response",
                 "created_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
                 "model":MODEL, "status":"in_progress", "store":false, "parallel_tool_calls":false,
                 "output":[], "error":null, "incomplete_details":null, "usage":null}),
         }
+    }
+
+    pub fn record(&mut self, begin: Instant, reason: &str, timings: &Value) {
+        let mut pass =
+            json!({"ms":begin.elapsed().as_millis() as u64, "length":reason == "length"});
+        for key in COUNTERS {
+            if timings[key].is_number() {
+                pass[key] = timings[key].clone();
+            }
+        }
+        self.passes.push(pass);
+    }
+
+    // Counters and fixed diagnostics only. Never add prompts, output or arguments.
+    pub fn log(&self, begin: Instant, mode: &str, error: Option<&'static str>) {
+        let line = json!({"ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "ms":begin.elapsed().as_millis() as u64, "mode":mode, "passes":self.passes,
+            "retry":self.retry.map(|r| r.0), "problem":self.retry.and_then(|r| r.1), "error":error});
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 
     async fn emit(&mut self, kind: &str, mut event: Value) -> Check<()> {
@@ -224,18 +257,31 @@ impl Events {
             .strip_prefix(MISSING_DELIMITER)
             .map(|rest| format!("{OPEN}{{{rest}"));
         match self.tools.parse(repaired.as_deref().unwrap_or(pending)) {
-            Ok(call) if self.started || repaired.is_some() => Ok(Some(Retry::Confirm(call))),
+            Ok(call) if self.started || repaired.is_some() => {
+                self.retry = Some(("confirm", None));
+                Ok(Some(Retry::Confirm(call)))
+            }
             Ok(call) => {
                 self.call = Some(call);
                 Ok(None)
             }
-            Err(CallError::Malformed(problem)) => Ok(Some(Retry::Repair(problem.into()))),
-            Err(CallError::Unknown) => Ok(Some(Retry::Repair(format!(
-                "Unknown tool. Choose from these available tools: {}.",
-                self.tools.enabled_names()
-            )))),
+            Err(CallError::Malformed(problem)) => {
+                self.retry = Some(("repair", Some(problem)));
+                Ok(Some(Retry::Repair(problem.into())))
+            }
+            Err(CallError::Unknown) => {
+                self.retry = Some(("repair", Some("Unknown tool")));
+                Ok(Some(Retry::Repair(format!(
+                    "Unknown tool. Choose from these available tools: {}.",
+                    self.tools.enabled_names()
+                ))))
+            }
             Err(CallError::Blocked(problem)) => Err(problem),
         }
+    }
+
+    pub fn retry_format(&self) -> &'static str {
+        self.tools.retry_format()
     }
 
     pub fn verifier(&self) -> Self {
@@ -397,7 +443,8 @@ impl Events {
 
     pub async fn finish(&mut self, reason: &str, usage: &Value, timings: &Value) -> Check<Value> {
         let incomplete = match reason {
-            "length" => true,
+            // Refuse a cut call. A complete one followed by another cut call is safe.
+            "length" => self.call.is_none() || self.text.trim_end().ends_with(CLOSE),
             "stop" => false,
             _ => return Err("Unexpected termination"),
         };

@@ -29,6 +29,37 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## v0.3.0: task success
+
+[`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
+
+On 22 December 2026 we ran it on a 24 GB M5 Pro with Codex CLI 0.179.0 and the unchanged M5 engine. Ten more tasks, never used to choose a setting, served as a control.
+
+| Per pass | `fb62154` | v0.3.0 candidate (before review fixes) |
+| --- | ---: | ---: |
+| Tasks passed, of 24 | 10 | **19** |
+| Control tasks passed, of 10 | 1 | **6** |
+| Invalid calls, 24 tasks | 22 | **2** |
+| Elapsed time, 24 tasks | 815 s | **336 s** |
+
+Each column is a single pass. The previous build, which differs only in its retry wording and idle limit, passed 16 and 18 tasks, then 7 and 7 control tasks. A checker error had rejected one correct script in the first of those passes and is now fixed. Expect a difference of one or two tasks between passes. The gain comes from fewer rejected calls and loops, not from faster generation.
+
+Thinking capped at 512 tokens passed 19 tasks on that previous build, took 634 s, and the engine rejected three replies with a malformed thinking channel. It stays off by default. A cold prompt of 32,760 tokens took 44.5 s to ingest.
+
+On AC power, `tests/benchmark.py` measured a median of 120.5 tok/s in the read-only profile and 122.5 tok/s with `--workspace-write`. The baseline measured 132.7 tok/s read-only earlier that day, under a different load.
+
+## v0.3.0 throughput on a 32 GB M5
+
+On 22 December 2026 we ran the [read-only benchmark](#run-it) on an Apple M5 with 32 GB of memory, AC power, macOS 27.3 and Codex CLI 0.179.0. We used the release build of `6a562a9` (Rust 1.100.1) after the review fixes and the installed Fieldfare executable (SHA-256 prefix `e1d3c44e`). Thinking was off. One shared server handled the warm-up and all three timed clients.
+
+| Turn | Output tokens | Uncached input tokens | Wall time | End-to-end tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1,603 | 232 | 31.49 s | 50.90 |
+| 2 | 1,640 | 236 | 26.03 s | 63.01 |
+| 3 | 1,590 | 235 | 23.39 s | 67.97 |
+
+All three file reads and response checks passed. The median was **63.01 tok/s**, above the 50 tok/s target. The median turn took 26.03 s. This single series used a different Fieldfare build from the v0.2.1 measurements below, with no attempt to match background load. It measures the full Codex turn and cannot establish a speedup attributable to the bridge alone.
+
 ## v0.2.1 experimental
 
 The v0.2.1 launcher keeps the path in Codex's system message stable for successive connections to one bridge in the same project and permission mode. Each client starts with an empty directory. Fieldfare still checks the exact token prefix and its retained context. A different project, a change to the conversation or a long response can reduce reuse.

@@ -28,6 +28,16 @@ SB = "/usr/bin/sandbox-exec"
 BASE = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LANG": "fr_FR.UTF-8"}
 
 
+def tool_path():
+    """Skip the xcrun shims: they need a writable cache and take seconds in the command sandbox."""
+    try:
+        root = subprocess.check_output(["/usr/bin/xcode-select", "-p"], env=BASE, text=True,
+                                       stderr=subprocess.DEVNULL, timeout=5).strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return BASE["PATH"]
+    return f"{root}/usr/bin:{BASE['PATH']}" if Path(root).is_absolute() else BASE["PATH"]
+
+
 def provider_base_url(thinking, budget=None):
     suffix = "/thinking" if thinking else ""
     if budget is not None:
@@ -52,9 +62,19 @@ def stop(proc):
             proc.wait()
 
 
-def spawn(stack, cmd, env):
+def open_log(stack, folder, name):
+    """Append counters and diagnostics to a private file, or discard them."""
+    if folder is None:
+        return subprocess.DEVNULL
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def spawn(stack, cmd, env, log=subprocess.DEVNULL):
     proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True, cwd="/")
+                            stderr=log, start_new_session=True, cwd="/")
     stack.callback(stop, proc)
     return proc
 
@@ -80,7 +100,7 @@ def ready(proc, port, key):
     raise RuntimeError(f"Startup timed out on port {port}.")
 
 
-def start(stack, backend, key):
+def start(stack, backend, key, logs=None):
     if not BINARY.is_file():
         raise RuntimeError("Run cargo build --release --locked in " + str(ROOT))
     for port in (18086, 18087):
@@ -91,10 +111,11 @@ def start(stack, backend, key):
             except OSError:
                 raise RuntimeError(f"Port {port} is already in use. Existing services were left running.") from None
     private = secrets.token_hex(32)
+    # Backend stderr may contain request data. Only persist the bridge's allowlisted counters.
     engine = spawn(stack, [backend, "--serve"], {**BASE, "HOME": str(Path.home()), ENGINE_KEY: private})
     ready(engine, 18086, private)
     bridge = spawn(stack, [SB, "-f", ROOT / "bridge.sb", "-D", f"PROGRAM={BINARY}", BINARY],
-                   {**BASE, API_KEY: key, ENGINE_KEY: private})
+                   {**BASE, API_KEY: key, ENGINE_KEY: private}, open_log(stack, logs, "bridge.log"))
     ready(bridge, 18087, key)
     return engine, bridge
 
@@ -152,7 +173,7 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
     home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
-    env = {**BASE, API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
+    env = {**BASE, "PATH": tool_path(), API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
            "CFFIXED_USER_HOME": str(home), "TMPDIR": str(home / "tmp") + "/",
            "TERM": os.environ.get("TERM", "xterm-256color")}
     # Codex applies its own macOS sandbox to commands. Seatbelt cannot nest.
@@ -174,18 +195,26 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         '"**/.aws"="deny","**/.codex"="deny",'
         # A glob matching the directory alone does not cover every descendant.
         '"**/.ssh/**"="deny","**/.aws/**"="deny","**/.codex/**"="deny",'
-        '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}}'
+        '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}'
+        + (f',{json.dumps(str(home / "scratch"))}="write"' if workspace_write else "") + "}"
     )
+    settings = []
+    if workspace_write:
+        # zsh stores here-documents in a file. Other temporary directories stay read-only.
+        (home / "scratch").mkdir(mode=0o700)
+        settings += ["shell_environment_policy.set={TMPPREFIX=" + json.dumps(str(home / "scratch/zsh"))
+                     + ",TMPDIR=" + json.dumps(str(home / "scratch")) + "}"]
     for feature in ["apps", "plugins", "hooks", "goals", "multi_agent", "view_image", "shell_snapshot"]:
         cmd += ["--disable", feature]
     for config in [
+        *settings,
         f'default_permissions="{profile}"',
         f"permissions.{profile}.filesystem=" + filesystem,
         f"permissions.{profile}.network.enabled=false",
         'approval_policy="never"', "skills.include_instructions=false",
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
-        'shell_environment_policy.inherit="core"',
+        'shell_environment_policy.inherit="core"', "allow_login_shell=false",
         'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
         "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
@@ -215,6 +244,8 @@ def main():
                         help="Enable Gemma thinking for this client")
     reflection.add_argument("--thinking-budget", type=int, choices=(512, 1024, 2048),
                         help="Enable Thinking and cap hidden tokens per Responses request")
+    parser.add_argument("--log", type=Path, metavar="DIR",
+                        help="Append request counters and fixed diagnostics to DIR/bridge.log")
     parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
     parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
     args = parser.parse_args()
@@ -229,6 +260,8 @@ def main():
         parser.error("--thinking applies to a client, not --serve")
     if args.serve and (args.prompt is not None or args.json) or args.json and args.prompt is None:
         parser.error("Choose --serve, [--json] PROMPT or interactive mode.")
+    if args.connect and args.log:
+        parser.error("--log applies when starting the services, not to --connect")
     if not args.connect and not args.backend:
         parser.error("Specify --backend or --connect.")
     key = os.environ.get(API_KEY, "") if args.serve or args.connect else secrets.token_hex(32)
@@ -242,7 +275,8 @@ def main():
         session = ready(None, 18087, key) if args.connect else None
         if not args.serve and not CODEX.is_file():
             parser.error(f"Cannot find Codex at {CODEX}")
-        services = () if args.connect else start(stack, args.backend.resolve(strict=True), key)
+        services = () if args.connect else start(
+            stack, args.backend.resolve(strict=True), key, args.log)
         print(banner(args.thinking, args.thinking_budget), file=sys.stderr, flush=True)
         if args.workspace_write:
             print(f"workspace-write · {Path.cwd()}", file=sys.stderr, flush=True)

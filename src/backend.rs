@@ -5,6 +5,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
+use std::time::Instant;
 use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
 
@@ -18,6 +19,14 @@ pub enum Thinking {
 }
 
 impl Thinking {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Capped(_) => "capped",
+        }
+    }
+
     pub fn budget(self) -> Option<u64> {
         match self {
             Self::Capped(n) => Some(n),
@@ -66,6 +75,9 @@ impl Thinking {
     }
 }
 
+// No byte arrives during prefill. A full context took 45 to 103 s on M5 Macs.
+const PREFILL_LIMIT: Duration = Duration::from_secs(300);
+
 // Both generations use the same fixed loopback endpoint and share the output budget.
 pub async fn generate(
     key: &str,
@@ -75,7 +87,9 @@ pub async fn generate(
 ) -> Check<Value> {
     let total = body["max_tokens"].as_u64().ok_or("Missing output budget")?;
     body["max_tokens"] = thinking.first_limit(total, events.tools_active()).into();
+    let begin = Instant::now();
     let (reason, usage, timings) = stream(key, &body, events, thinking).await?;
+    events.record(begin, &reason, &timings);
     if let Some(request) = events.pending_call()? {
         // Never feed the model its candidate. Only a malformed call can be
         // regenerated without an exact match.
@@ -90,14 +104,14 @@ pub async fn generate(
         body["max_tokens"] = Value::from(left);
         let mut hint = match &request {
             Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
-            Retry::Repair(problem) => format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text."),
+            Retry::Repair(problem) => format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text.{}", events.retry_format()),
         };
         if reason == "length" {
             let lines = (left / 32).clamp(1, 16);
             hint.push_str(&format!(
                 " The previous call hit the output limit. This call has {left} tokens. \
                  For a large write, send ONLY the next chunk of at most {lines} complete lines. \
-                 Close the JSON and </tool_call> immediately after that chunk. \
+                 Close the call with </tool_call> immediately after that chunk. \
                  Preserve prior work and wait for the result before continuing."
             ));
         }
@@ -107,7 +121,9 @@ pub async fn generate(
         )?;
         let mut retry = events.verifier();
         let mode = thinking.confirmation(timings["reasoning_n"].as_u64().unwrap_or(0), left);
+        let begin = Instant::now();
         let (stop, used, stats) = stream(key, &body, &mut retry, mode).await?;
+        events.record(begin, &stop, &stats);
         if thinking.budget().is_some()
             && mode == Thinking::Off
             && (stats["reasoning_n"].as_u64().unwrap_or(0) != 0
@@ -156,7 +172,7 @@ async fn stream(
         .header("Connection", "close")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|_| BAD)?;
-    let res = timeout(Duration::from_secs(120), client.send_request(request))
+    let res = timeout(PREFILL_LIMIT, client.send_request(request))
         .await
         .map_err(|_| "Local model did not respond")?
         .map_err(|_| "Local model connection failed")?;
@@ -172,7 +188,7 @@ async fn stream(
     let mut timings = Value::Null;
     let mut finish = None;
     events.start().await?;
-    while let Some(frame) = timeout(Duration::from_secs(120), stream.frame())
+    while let Some(frame) = timeout(PREFILL_LIMIT, stream.frame())
         .await
         .map_err(|_| "Local model idle timeout")?
     {

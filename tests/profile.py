@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,35 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import launch  # noqa: E402
+
+
+class ServiceLog(unittest.TestCase):
+    def test_backend_stderr_never_reaches_service_logs(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            backend = folder / "backend"
+            backend.write_text("#!/bin/sh\necho 'synthetic private argument' >&2\n")
+            backend.chmod(0o700)
+            with ExitStack() as stack, patch.object(launch, "BINARY", backend), \
+                    patch.object(launch, "ready", side_effect=lambda proc, *_: proc.wait(timeout=5)), \
+                    patch.object(launch, "SB", "/usr/bin/true"), patch.object(launch.socket, "socket"):
+                launch.start(stack, backend, "k" * 64, folder)
+            for path in folder.glob("*.log"):
+                self.assertNotIn("synthetic private argument", path.read_text())
+
+    def test_private_append_only_file_and_no_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "logs"
+            for text in (b"a", b"b"):
+                with ExitStack() as stack:
+                    os.write(launch.open_log(stack, folder, "engine.log"), text)
+            file = folder / "engine.log"
+            self.assertEqual(file.read_bytes(), b"ab")
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            (folder / "bridge.log").symlink_to(file)
+            with ExitStack() as stack, self.assertRaises(OSError):
+                launch.open_log(stack, folder, "bridge.log")
+            self.assertEqual(launch.open_log(None, None, "engine.log"), subprocess.DEVNULL)
 
 
 class ClientHome(unittest.TestCase):

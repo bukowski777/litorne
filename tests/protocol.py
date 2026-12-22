@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -87,8 +88,10 @@ class LocalBridge(unittest.TestCase):
         threading.Thread(target=cls.mock.serve_forever, daemon=True).start()
         cls.addClassCleanup(cls.mock.shutdown)
         binary = ROOT / "target/release/litorne"
-        cls.proc = subprocess.Popen([binary], env={"LITORNE_API_KEY": CLIENT,
-                                                    "ANE_FIELDFARE_API_KEY": BACKEND})
+        cls.log = tempfile.TemporaryFile("w+")
+        cls.addClassCleanup(cls.log.close)
+        cls.proc = subprocess.Popen([binary], stderr=cls.log, env={"LITORNE_API_KEY": CLIENT,
+                                                                   "ANE_FIELDFARE_API_KEY": BACKEND})
         cls.addClassCleanup(cls.stop)
         for _ in range(100):
             if cls.proc.poll() is not None:
@@ -133,6 +136,25 @@ class TestBridge(LocalBridge):
         self.assertEqual(request(None, {}, "/v1/models")[0], 401)
         self.assertEqual(request(None, AUTH, "/v1/models")[0], 200)
         self.assertEqual(len(self.mock.received), 0)
+
+    def test_log_counts_passes_and_retries_without_any_content(self):
+        secret = "contenu-prive-" + secrets.token_hex(8)
+        start = self.log.seek(0, os.SEEK_END)
+        wrong = CALL.replace('"n":3', f'"n":"{secret}"')
+        for replies in ([secret], [MIXED, CALL], [wrong, CALL], [wrong, wrong]):
+            self.mock.replies, self.mock.received = replies, []
+            request(body(input=secret, tools=[TOOL]))
+        request(body(input=secret, previous_response_id=secret))
+        self.log.seek(start)
+        raw = self.log.read()
+        self.assertNotIn(secret, raw)
+        self.assertNotIn("lookup", raw)
+        lines = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual([(len(e["passes"]), e["retry"], e["error"] is None) for e in lines],
+                         [(1, None, True), (2, "confirm", True), (2, "repair", True),
+                          (2, "repair", False), (0, None, False)])
+        self.assertEqual(lines[2]["problem"], "Expected an integer argument.")
+        self.assertEqual(lines[0]["passes"][0]["predicted_n"], 4)
 
     def test_connect_does_not_start_a_model_or_accept_an_invalid_key(self):
         for value in ["", secrets.token_hex(32)]:
@@ -193,7 +215,7 @@ class TestBridge(LocalBridge):
             path, auth, sent = self.mock.received[-1]
             self.assertEqual(path, f"/v1/chat/completions/thinking/{cap}")
             self.assertTrue(auth)
-            self.assertEqual(sent["max_tokens"], 4096)
+            self.assertEqual(sent["max_tokens"], 8192)
         self.assertEqual(len(self.mock.received), 3)
         self.assertEqual(request(body(), path="/v1/thinking/513/responses")[0], 404)
         self.mock.forced = None
@@ -260,11 +282,11 @@ class TestBridge(LocalBridge):
         self.assertNotIn("response.function_call_arguments", raw)
         self.assertEqual(len(self.mock.received), 1)
         messages = self.mock.received[0][2]["messages"]
-        self.assertNotIn("last two shell calls", messages[0]["content"])
+        self.assertNotIn("last shell calls were repeated", messages[0]["content"])
         self.assertEqual(messages[-1]["role"], "user")
         result, hint = messages[-1]["content"].rsplit("\n\n", 1)
         self.assertIn("same result", result)
-        self.assertIn("last two shell calls", hint)
+        self.assertIn("last shell calls were repeated", hint)
 
     def test_thinking_requires_the_engine_hidden_token_count(self):
         status, raw = request(body(), path="/v1/thinking/responses")
@@ -341,7 +363,7 @@ class TestBridge(LocalBridge):
         self.assertIn("Bonjour", second_request)
         self.assertNotIn("Je consulte le dossier", second_request)
         self.assertNotIn(CALL, self.mock.received[1][2]["messages"][0]["content"])
-        self.assertEqual(self.mock.received[1][2]["max_tokens"], 4096 - 4)
+        self.assertEqual(self.mock.received[1][2]["max_tokens"], 8192 - 4)
 
     def test_colon_requires_confirmation_after_long_history_with_reserved_markers(self):
         intro = "Je lis le fichier :"
@@ -599,6 +621,22 @@ class TestBridge(LocalBridge):
                 result = events[-1]["response"]
                 self.assertEqual(result["usage"]["output_tokens"], total)
                 self.assertEqual([o["input"] for o in result["output"]], ["first chunk"])
+
+    def test_first_of_several_shell_calls_runs_even_when_a_later_one_is_cut(self):
+        shell = {"type": "function", "name": "exec_command", "parameters": {
+            "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
+        first = "<tool_call>\npwd\n</tool_call>"
+        for reply, reason, status in [(first + "\n<tool_call>\nls", "length", 200),
+                                      ("<tool_call>\npwd\n<tool_call>\nls", "length", 502),
+                                      ("<tool_call>\ncat <<EOF\n</tool_call>\n<tool_call>\nls", "length", 502),
+                                      (first, "length", 502), (first[:-1], "length", 502)]:
+            with self.subTest(reply=reply):
+                self.mock.reply, self.mock.finish = reply, reason
+                code, raw = request(body(tools=[shell]))
+                self.assertEqual(code, status, raw[:200])
+                if status == 200:
+                    [call] = json.loads(raw)["output"]
+                    self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
 
     def test_second_truncation_stops_without_a_partial_call(self):
         self.mock.replies = [CALL[:30], CALL[:20]]

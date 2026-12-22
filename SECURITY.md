@@ -17,6 +17,10 @@ The launcher generates distinct credentials for the engine and the client. A use
 
 Successive `--connect` clients can use the same path for a fresh temporary home. The path depends on a random bridge instance ID, the project directory and the permission mode. Each client must create its directory exclusively with mode 0700. After the client exits, the launcher moves the directory into its own scratch space for cleanup. A concurrent client, an occupied path (including a symlink), an older bridge or a shared temporary root causes a fallback to a random home. A forced termination can leave an occupied path. Restarting the bridge changes the scope without adopting or deleting the old directory.
 
+## Logs
+
+No log is written by default. `--log DIR` appends to `bridge.log`, created with mode 0600. A missing `DIR` is created with mode 0700. The bridge records one JSON line per request with times, token counts and fixed error labels, never prompts, tool arguments, results or answers. The launcher discards raw engine stderr because it can include request data.
+
 ## Optional Fieldfare build
 
 The [M5 recipe](optimizations/README.md) runs Git, a local tokenizer and SwiftPM under your normal account before the engine sandbox applies. Use a trusted checkout, toolchain and package caches. Check the patches, dependency lock, weights and resource bundles before activating a build. The builder checks the vocabulary digest during preparation. The runtime pin covers only the executable.
@@ -34,12 +38,12 @@ Keep the experimental build local. Update and retest the pinned engine dependenc
 
 Launch from a dedicated project directory. With `--workspace-write`, commands can create, overwrite and delete ordinary project files. Use version control or a backup. Review changes, including untracked files and any code or scripts that might run later. Quitting the client discards its permission settings. File changes persist.
 
-Both profiles keep the system temporary roots read-only outside the workspace. They deny access to `.env`, `.env.*` and the `.ssh`, `.aws` and `.codex` directories inside the project. The project’s `.git` and `.agents` directories stay read-only. The launcher rejects the write flag on a server-only invocation. Clients of a shared server choose their permissions independently. [Test the boundary](docs/setup.md#verify-the-boundaries) on your version of macOS and Codex CLI.
+Both profiles keep the system temporary roots read-only outside the workspace. With `--workspace-write`, commands can also write to one private scratch directory inside the client's temporary home, because zsh needs a file for each here-document. It has mode 0700 and disappears with the client. They deny access to `.env`, `.env.*` and the `.ssh`, `.aws` and `.codex` directories inside the project. The project’s `.git` and `.agents` directories stay read-only. The launcher rejects the write flag on a server-only invocation. Clients of a shared server choose their permissions independently. [Test the boundary](docs/setup.md#verify-the-boundaries) on your version of macOS and Codex CLI.
 
 ## What remains possible
 
 - The CLI process retains its normal operating-system rights. Its command sandbox permits some system and temporary paths. Read-only access is sufficient to disclose data. The profile denies common workspace paths such as `.env`, `.ssh`, `.aws` and `.codex`, but cannot recognize every secret.
-- Prompt injection is possible through project files, instructions and tool output. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
+- The bridge quotes tool output line by line and escapes call tags. Prompt injection through project files, instructions and tool output remains possible. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
 - A valid proposal after prose or with a [missing opening delimiter](docs/api.md#missing-opening-delimiter) needs an identical standalone confirmation before dispatch. For [malformed calls or unknown tool names](docs/api.md#malformed-standalone-calls), the model can generate a fresh call from the original history. Both paths restore escaped Gemma markers in the arguments before enforcing schema, tool selection and permission checks. Neither grants permissions or substitutes for human review.
 - A malicious process under the same account could read process state or modify local files. The digest covers the server executable only. Use a separate macOS account when stronger isolation is needed.
 - Apple has deprecated `sandbox-exec`. Check the profiles on your macOS release. Keep the launcher’s failure behavior intact if a sandbox is unavailable.

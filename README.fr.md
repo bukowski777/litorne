@@ -2,13 +2,12 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, avec un chevron sur l’aile et trois taches reliées sur le poitrail">
 </p>
 
-<h1 align="center">Litorne v0.2.1</h1>
+<h1 align="center">Litorne v0.3.0</h1>
 
 <p align="center"><strong>Utilisez Gemma 4 26B-A4B Instruct en 4 bits dans Codex CLI sur un Mac Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-source.zip">Télécharger les sources (ZIP)</a> ·
-  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Notes de version</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">Versions publiées</a> ·
   <a href="#démarrage">Démarrage</a> ·
   <a href="#activer-thinking-à-la-demande">Thinking</a> ·
   <a href="#autoriser-les-modifications">Écriture</a> ·
@@ -19,44 +18,28 @@
 
 ---
 
-**Gemma génère les réponses sur votre Mac.** Codex CLI fournit l’interface et contrôle l’exécution des commandes. Litorne traduit les requêtes Responses au format Chat Completions pour [ANE Fieldfare](https://github.com/zw5/ane-fieldfare), transmet les réponses en continu et vérifie les appels d’outils.
+**Demandez à Codex de trouver un bug, puis de le corriger et de lancer les tests.** Litorne relie Codex CLI à [ANE Fieldfare](https://github.com/zw5/ane-fieldfare), qui fait tourner Gemma sur votre Mac. La passerelle Rust convertit les requêtes Responses de Codex au format Chat Completions, transmet les réponses en continu et vérifie chaque appel d’outil avant de le transmettre à Codex pour exécution.
 
-## Quel modèle tourne sur le Mac ?
-
-Le profil M5 utilise les [poids `mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) convertis au format `.gturbo`. C’est la version de Gemma 4 entraînée à suivre des instructions. Son [architecture à mélange d’experts](https://arxiv.org/pdf/2607.02770) active environ **3,8 milliards de paramètres par token sur 26 milliards**.
-
-Le [serveur local](examples/fieldfare) utilise Metal, un contexte de 32 768 tokens au total et une température de zéro. [DFlash](UPSTREAM.md#reference-environment) propose jusqu’à six tokens par étape dans le profil optimisé. Gemma les vérifie et décide lesquels conserver.
-
-## Où se situe Gemma face aux modèles de pointe ?
-
-Sur l’[indice général de capacités d’Epoch AI](https://epoch.ai/data-insights/naive-eci-frontier) de décembre 2026, Gemma 4 26B-A4B obtient **141,7 points**, derrière GPT-6.2 Astra (170,9) et Claude Fable 5.2 (172,4). Cet indice agrège plusieurs évaluations. Il ne prédit pas le taux de réussite d’un agent sur votre dépôt.
-
-Sur les exercices de programmation de LiveCodeBench v6, [Google publie 77,1 %](https://deepmind.google/models/gemma/gemma-4/) pour ce modèle avec le mode *Thinking* activé. [Par défaut, Fieldfare le désactive](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift#L258-L286). Ces scores ne mesurent pas la version 4 bits exécutée ici. Pour évaluer une correction, examinez les changements et exécutez les tests du dépôt.
+- **Vous choisissez quand écrire.** La session démarre en lecture seule. Activez [`--workspace-write`](#autoriser-les-modifications) pour modifier le projet. Les commandes restent sans accès réseau dans les deux modes.
+- **Gemma écrit directement les commandes shell.** Litorne [les convertit au format attendu par Codex](docs/api.md#raw-shell-commands), vérifie leurs arguments et bloque les boucles de commandes qui renvoient les mêmes résultats.
+- **Gardez le modèle en mémoire entre deux sessions.** Avec [`--serve` et `--connect`](#réutiliser-le-cache-kv), Fieldfare peut réutiliser le début du contexte. Chaque client Codex reçoit un dossier personnel temporaire vide.
 
 ## Performances dans Codex sur Apple M5
 
-Sur un Mac de 32 Go alimenté sur secteur, en mode normal, la v0.2.1 a dépassé 50 tok/s sur **7 des 9 tours** en lecture seule. Les 18 lectures de fichier des deux versions ont réussi.
+**Neuf tâches réussies de plus sur 24, avec le même moteur.** Les [essais sur M5 Pro de 24 Go](docs/benchmark.md#v030-task-success) vérifient les fichiers produits, par exemple après la correction d’un calcul de prix, l’ajout de tests ou la modification d’un SVG.
 
-| Mesure par tour | v0.2.0 | v0.2.1 |
+| Un passage par version | Avant (`fb62154`) | v0.3.0 avant revue |
 | --- | ---: | ---: |
-| Débit médian, client et outils compris | 42,74 tok/s | **53,90 tok/s** |
-| Tours au-dessus de 50 tok/s | 1 sur 9 | **7 sur 9** |
-| Durée médiane | 42,61 s | **32,36 s** |
-| Tokens d’entrée à recalculer en médiane | 3 244 | **251** |
+| Tâches réussies | 10/24 | **19/24** |
+| Tâches témoins réussies | 1/10 | **6/10** |
+| Appels d’outils invalides sur les 24 tâches | 22 | **2** |
+| Durée des 24 tâches | 13 min 35 s | **5 min 36 s** |
 
-Chaque tour lance un client Codex, lit un fichier et génère du code Python avec ses tests. Le [banc de mesure](tests/benchmark.py#L18-L30) vérifie la lecture et la présence de trois éléments dans la réponse. Il n’exécute pas le code généré. La charge du Mac a varié et aucune paire n’a rempli tous les critères de charge équivalente. Ces mesures ne garantissent pas un débit continu de 50 tok/s.
-
-[Protocole et résultats détaillés](docs/benchmark.md#v021-experimental) · [Mesures M5 en JSON](https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-m5.json) · [Reproduire le test](docs/benchmark.md#run-it)
-
-## Réutiliser le cache KV
-
-Démarrez un [serveur local avec `--serve`](docs/api.md), puis utilisez `--connect` depuis le même projet avec les mêmes permissions. Chaque client reçoit un dossier vide au même emplacement. Le début du prompt reste stable et Fieldfare peut réutiliser les calculs précédents. Une session concurrente reçoit un chemin distinct. Un lancement autonome démarre son propre moteur.
-
-Si vous avez déjà compilé le [profil M5](optimizations/README.md) pour la v0.2.0, vous pouvez le conserver en mode normal. La liste initiale de 32 768 candidats de DFlash est indépendante de la taille du contexte.
+**63,01 tok/s de médiane sur M5 de 32 Go.** Après les corrections de revue, les [trois tours en lecture seule](docs/benchmark.md#v030-throughput-on-a-32-gb-m5) ont atteint 50,90, 63,01 et 67,97 tok/s sur secteur. Le chronomètre inclut le lancement de Codex, la lecture du fichier et la réponse. Les essais historiques utilisaient une autre compilation de Fieldfare et la charge du Mac n’a pas été contrôlée. Ces mesures ne permettent pas d’isoler l’effet de la passerelle sur le débit.
 
 ## Démarrage
 
-Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Avec le [ZIP de la v0.2.1](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), ouvrez le dossier extrait et exécutez uniquement la dernière commande. Pour la branche principale, exécutez le bloc entier.
+Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Si vous avez déjà extrait les sources de la v0.3.0, exécutez uniquement la dernière commande dans le dossier extrait.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -79,9 +62,15 @@ cd /chemin/vers/le/projet
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
 
+## Réutiliser le cache KV
+
+Démarrez un [serveur local avec `--serve`](docs/api.md), puis utilisez `--connect` depuis le même projet avec les mêmes permissions. Chaque client reçoit un dossier vide au même emplacement. Le début du prompt reste stable et Fieldfare peut réutiliser les calculs précédents. Une session concurrente reçoit un chemin distinct. Un lancement autonome démarre son propre moteur.
+
+Si vous avez déjà compilé le [profil M5](optimizations/README.md) pour la v0.2.0, vous pouvez le conserver en mode normal. La liste initiale de 32 768 candidats de DFlash est indépendante de la taille du contexte.
+
 ## Activer Thinking à la demande
 
-**Version de développement uniquement.** Le ZIP v0.2.1 et son moteur restent en mode normal. Pour utiliser Thinking, compilez la passerelle actuelle et le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
+Pour utiliser Thinking avec Litorne v0.3.0, compilez le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
 
 Depuis le dossier de Litorne, ajoutez `--thinking` pour une session interactive ou pour une seule question.
 
@@ -91,7 +80,7 @@ Depuis le dossier de Litorne, ajoutez `--thinking` pour une session interactive 
 ./launch.py --backend ./examples/fieldfare --thinking-budget 512
 ```
 
-`--thinking-budget` active la réflexion et la plafonne à `512`, `1024` ou `2048` tokens. Avec les outils activés, Litorne réserve 512 des 4 096 tokens de sortie habituels pour une éventuelle reprise. Si Gemma utilise tout son plafond de réflexion, il lui reste respectivement 3 072, 2 560 ou 1 536 tokens pour la première réponse ou le premier appel. Sans outil, la première génération dispose des 4 096 tokens, réflexion comprise.
+`--thinking-budget` active la réflexion et la plafonne à `512`, `1024` ou `2048` tokens. Avec les outils activés, Litorne réserve 512 des 8 192 tokens de sortie habituels pour une éventuelle reprise. Si Gemma utilise tout son plafond de réflexion, il lui reste respectivement 7 168, 6 656 ou 5 632 tokens pour la première réponse ou le premier appel. Sans outil, la première génération dispose des 8 192 tokens, réflexion comprise.
 
 La confirmation ou la correction d’un appel partage le budget de la requête. Chaque nouvelle requête de Codex, y compris après un résultat d’outil, renouvelle le budget. Si une écriture est tronquée, Litorne demande à Gemma de la fractionner en plusieurs appels. Le plafonnement de la réflexion nécessite de recompiler le moteur avec le [correctif expérimental](optimizations/fieldfare/thinking-budget.patch).
 
@@ -113,6 +102,33 @@ Essayez *« Ajoute un test pour cette fonction, exécute-le et montre-moi les ch
 > Sauvegardez votre projet. Les commandes restent sans accès réseau dans les deux modes. Le [confinement](SECURITY.md) bloque notamment `.env` et `.ssh`, mais des fichiers accessibles peuvent contenir des secrets. Gardez les deux services sur `127.0.0.1`.
 
 Sur un serveur partagé, passez `--connect --workspace-write` au client qui doit écrire. Consultez le [guide des permissions et des tests](docs/setup.md#choose-what-codex-can-change).
+
+## Quel modèle tourne sur le Mac ?
+
+Le profil M5 utilise les [poids `mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) convertis au format `.gturbo`. C’est la version de Gemma 4 entraînée à suivre des instructions. Son [architecture à mélange d’experts](https://arxiv.org/pdf/2607.02770) active environ **3,8 milliards de paramètres par token sur 26 milliards**.
+
+Le [serveur local](examples/fieldfare) utilise Metal, un contexte de 32 768 tokens au total et une température de zéro. [DFlash](UPSTREAM.md#reference-environment) propose jusqu’à six tokens par étape dans le profil optimisé. Gemma les vérifie et décide lesquels conserver.
+
+## Où se situe Gemma face aux modèles de pointe ?
+
+Sur l’[indice général de capacités d’Epoch AI](https://epoch.ai/data-insights/naive-eci-frontier) de décembre 2026, Gemma 4 26B-A4B obtient **141,7 points**, derrière GPT-6.2 Astra (170,9) et Claude Fable 5.2 (172,4). Cet indice agrège plusieurs évaluations. Il ne prédit pas le taux de réussite d’un agent sur votre dépôt.
+
+Sur les exercices de programmation de LiveCodeBench v6, [Google publie 77,1 %](https://deepmind.google/models/gemma/gemma-4/) pour ce modèle avec le mode *Thinking* activé. [Par défaut, Fieldfare le désactive](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift#L258-L286). Ces scores ne mesurent pas la version 4 bits exécutée ici. Pour évaluer une correction, examinez les changements et exécutez les tests du dépôt.
+
+## Résultats historiques de la v0.2.1
+
+Sur un Mac de 32 Go alimenté sur secteur, en mode normal, la v0.2.1 a dépassé 50 tok/s sur **7 des 9 tours** en lecture seule. Les 18 lectures de fichier des deux versions ont réussi.
+
+| Mesure par tour | v0.2.0 | v0.2.1 |
+| --- | ---: | ---: |
+| Débit médian, client et outils compris | 42,74 tok/s | **53,90 tok/s** |
+| Tours au-dessus de 50 tok/s | 1 sur 9 | **7 sur 9** |
+| Durée médiane | 42,61 s | **32,36 s** |
+| Tokens d’entrée à recalculer en médiane | 3 244 | **251** |
+
+Chaque tour lance un client Codex, lit un fichier et génère du code Python avec ses tests. Le [banc de mesure](tests/benchmark.py#L18-L30) vérifie la lecture et la présence de trois éléments dans la réponse. Il n’exécute pas le code généré. La charge du Mac a varié et aucune paire n’a rempli tous les critères de charge équivalente. Ces mesures ne garantissent pas un débit continu de 50 tok/s.
+
+[Protocole et résultats détaillés](docs/benchmark.md#v021-experimental) · [Mesures M5 en JSON](https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-m5.json) · [Reproduire le test](docs/benchmark.md#run-it)
 
 ## API et développement
 
