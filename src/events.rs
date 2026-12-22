@@ -4,13 +4,13 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 
-const CALL_LINE: &str = "\n<tool_call>";
+const CALL_LINE: &str = "\n<tool_call";
 const MISSING_DELIMITER: &str = "<tool_call{";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
 
 pub enum Retry {
     Confirm(Call),
-    Repair(&'static str),
+    Repair(String),
 }
 
 #[derive(Clone, Copy)]
@@ -184,31 +184,11 @@ impl Events {
         )
     }
 
-    pub fn pending_call(&mut self) -> Check<Option<Retry>> {
-        let pending = &self.text[self.sent..];
-        if !self.tools.active() || pending.trim().is_empty() {
-            return Ok(None);
-        }
-        if !self.started {
-            // A missing '>' has an unambiguous interpretation. Require the exact
-            // same validated call on the second pass, as for a call after prose.
-            let repaired = pending
-                .trim_start()
-                .strip_prefix(MISSING_DELIMITER)
-                .map(|rest| format!("{OPEN}{{{rest}"));
-            return match self.tools.parse(repaired.as_deref().unwrap_or(pending)) {
-                Ok(call) if repaired.is_some() => Ok(Some(Retry::Confirm(call))),
-                Ok(call) => {
-                    self.call = Some(call);
-                    Ok(None)
-                }
-                Err(CallError::Malformed(problem)) => Ok(Some(Retry::Repair(problem))),
-                Err(CallError::Blocked(problem)) => Err(problem),
-            };
-        }
-        if !pending.starts_with(CALL_LINE) {
-            return Ok(None);
-        }
+    pub fn tools_active(&self) -> bool {
+        self.tools.active()
+    }
+
+    fn quoted_call(&self) -> bool {
         let prose = self.text[..self.sent].trim_end();
         let example = prose
             .strip_suffix(':')
@@ -218,13 +198,44 @@ impl Events {
                     .iter()
                     .any(|label| word.eq_ignore_ascii_case(label))
             });
-        if example || prose.contains("```") || prose.contains("~~~") || prose.contains(OPEN) {
+        example || prose.contains("```") || prose.contains("~~~") || prose.contains(OPEN)
+    }
+
+    pub fn pending_call(&mut self) -> Check<Option<Retry>> {
+        let pending = &self.text[self.sent..];
+        if !self.tools.active() || pending.trim().is_empty() {
+            return Ok(None);
+        }
+        if self.started
+            && (!pending
+                .strip_prefix(CALL_LINE)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['>', '{']))
+                || self.quoted_call())
+        {
             return Ok(None);
         }
         if pending.len() > 131_072 {
             return Err("Tool call too large");
         }
-        Ok(Some(Retry::Confirm(self.tools.parse(pending)?)))
+        // A missing '>' and a call after prose both require exact confirmation
+        // if the candidate is valid. Invalid candidates never reach the client.
+        let repaired = pending
+            .trim_start()
+            .strip_prefix(MISSING_DELIMITER)
+            .map(|rest| format!("{OPEN}{{{rest}"));
+        match self.tools.parse(repaired.as_deref().unwrap_or(pending)) {
+            Ok(call) if self.started || repaired.is_some() => Ok(Some(Retry::Confirm(call))),
+            Ok(call) => {
+                self.call = Some(call);
+                Ok(None)
+            }
+            Err(CallError::Malformed(problem)) => Ok(Some(Retry::Repair(problem.into()))),
+            Err(CallError::Unknown) => Ok(Some(Retry::Repair(format!(
+                "Unknown tool. Choose from these available tools: {}.",
+                self.tools.enabled_names()
+            )))),
+            Err(CallError::Blocked(problem)) => Err(problem),
+        }
     }
 
     pub fn verifier(&self) -> Self {
@@ -239,17 +250,36 @@ impl Events {
         usage: &Value,
         timings: &Value,
     ) -> Check<()> {
-        if reason != "stop" || retry.started {
+        if reason == "length" {
+            return Err("Tool retry reached the output limit. Try smaller chunks.");
+        }
+        if reason != "stop" {
             return Err(UNCONFIRMED);
         }
-        let call = self.tools.parse(&retry.text)?;
-        if let Retry::Confirm(expected) = request
-            && call != expected
-        {
-            return Err(UNCONFIRMED);
-        }
+        let call = if retry.started {
+            // A normal answer declines an optional call after visible prose.
+            // Keep only what the client saw before the candidate.
+            if !matches!(request, Retry::Confirm(_))
+                || !self.started
+                || self.text[..self.sent].trim().is_empty()
+                || retry.text.trim().is_empty()
+                || retry.text.contains("<tool_call")
+                || retry.text.contains("</tool_call")
+            {
+                return Err(UNCONFIRMED);
+            }
+            None
+        } else {
+            let call = self.tools.parse(&retry.text)?;
+            if let Retry::Confirm(expected) = request
+                && call != expected
+            {
+                return Err(UNCONFIRMED);
+            }
+            Some(call)
+        };
         self.retry_counts = Some(Self::read_counts(usage, timings)?);
-        self.call = Some(call);
+        self.call = call;
         self.text.truncate(self.sent);
         Ok(())
     }

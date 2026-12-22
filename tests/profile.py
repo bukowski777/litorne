@@ -93,6 +93,8 @@ class Profile(unittest.TestCase):
 
         with ExitStack() as stack, patch.object(
             launch.subprocess, "check_output", return_value="Apple M5"
+        ), patch.object(
+            launch, "CODEX", Path(sys.executable)
         ), patch.object(launch.subprocess, "Popen", return_value=FinishedClient()) as popen:
             launch.cli(stack, "k" * 64, "Answer OK.", True, False)
 

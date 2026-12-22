@@ -154,7 +154,7 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
     // Escape only the rendered copy, after joining all sources of content.
     for message in &mut messages {
         if let Value::String(content) = &mut message["content"] {
-            escape_controls(content);
+            crate::markers::escape(content);
         }
     }
     Ok(messages)
@@ -171,51 +171,6 @@ pub fn append_hint(messages: &mut [Value], hint: &str) -> Check<()> {
     content.push_str("\n\n");
     content.push_str(hint);
     Ok(())
-}
-
-fn escape_controls(content: &mut String) {
-    const MARKERS: &[&str] = &[
-        "<bos>",
-        "<eos>",
-        "<pad>",
-        "<unk>",
-        "<mask>",
-        "<|tool>",
-        "<tool|>",
-        "<|tool_call>",
-        "<tool_call|>",
-        "<|tool_response>",
-        "<tool_response|>",
-        "<|think|>",
-        "<|channel>",
-        "<channel|>",
-        "<|turn>",
-        "<turn|>",
-        "<|image>",
-        "<|audio>",
-        "<|image|>",
-        "<|audio|>",
-        "<image|>",
-        "<audio|>",
-        "<|video|>",
-        "<|\"|>",
-    ];
-    let mut escaped = String::new();
-    let mut start = 0;
-    for (at, _) in content.match_indices('<') {
-        if MARKERS
-            .iter()
-            .any(|marker| content[at..].starts_with(marker))
-        {
-            escaped.push_str(&content[start..=at]);
-            escaped.push('\u{200b}');
-            start = at + 1;
-        }
-    }
-    if start != 0 {
-        escaped.push_str(&content[start..]);
-        *content = escaped;
-    }
 }
 
 pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {

@@ -10,12 +10,14 @@ pub type Check<T> = Result<T, &'static str>;
 #[derive(Debug)]
 pub enum CallError {
     Malformed(&'static str),
+    Unknown,
     Blocked(&'static str),
 }
 
 impl From<CallError> for &'static str {
     fn from(error: CallError) -> Self {
         match error {
+            CallError::Unknown => "Unknown tool",
             CallError::Malformed(message) | CallError::Blocked(message) => message,
         }
     }
@@ -130,6 +132,14 @@ impl Tools {
         !self.enabled.is_empty()
     }
 
+    pub fn enabled_names(&self) -> String {
+        self.enabled
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn instructions(&self) -> String {
         if !self.active() {
             return String::new();
@@ -197,7 +207,7 @@ impl Tools {
             let inner = rest.strip_prefix(OPEN).ok_or(INCOMPLETE)?;
             // Read exactly one JSON value. A tag inside a quoted argument is data.
             let mut values = serde_json::Deserializer::from_str(inner).into_iter::<Value>();
-            let data = values.next().ok_or(INCOMPLETE)?.map_err(|e| {
+            let mut data = values.next().ok_or(INCOMPLETE)?.map_err(|e| {
                 if e.is_eof() {
                     INCOMPLETE
                 } else {
@@ -206,8 +216,14 @@ impl Tools {
             })?;
             if let Some(name) = data["name"].as_str()
                 && !self.enabled.contains(name)
+                && self.specs.contains_key(name)
             {
-                return Err(Blocked("Unadvertised or disabled tool"));
+                return Err(Blocked("Disabled tool"));
+            }
+            for key in ["arguments", "input"] {
+                if let Some(payload) = data.get_mut(key) {
+                    crate::markers::restore(payload).map_err(Malformed)?;
+                }
             }
             let call = self.check_call(&data)?;
             if self.repeated_shell.is_some() && self.repeated_shell == call.shell_key() {
@@ -242,7 +258,24 @@ impl Tools {
         let name = data["name"]
             .as_str()
             .ok_or(Malformed("Missing string tool name."))?;
-        let spec = self.specs.get(name).ok_or(Blocked("Unadvertised tool"))?;
+        let spec = self.specs.get(name);
+        let args = &data["arguments"];
+        // An unknown name must never turn a permission refusal into a retry.
+        if (spec.is_none()
+            || matches!(
+                name,
+                "exec_command" | "shell_command" | "shell" | "write_stdin"
+            ))
+            && (args
+                .get("sandbox_permissions")
+                .is_some_and(|s| s != "use_default")
+                || ["prefix_rule", "justification", "additional_permissions"]
+                    .iter()
+                    .any(|k| args.get(k).is_some()))
+        {
+            return Err(Blocked("Permission overrides are disabled"));
+        }
+        let spec = spec.ok_or(CallError::Unknown)?;
         let custom = spec["type"] == "custom";
         let payload = if custom {
             data["input"]
@@ -250,19 +283,6 @@ impl Tools {
                 .ok_or(Malformed("Custom tool input must be a string."))?
                 .to_string()
         } else {
-            let args = &data["arguments"];
-            if matches!(
-                name,
-                "exec_command" | "shell_command" | "shell" | "write_stdin"
-            ) && (args
-                .get("sandbox_permissions")
-                .is_some_and(|s| s != "use_default")
-                || ["prefix_rule", "justification", "additional_permissions"]
-                    .iter()
-                    .any(|k| args.get(k).is_some()))
-            {
-                return Err(Blocked("Permission overrides are disabled"));
-            }
             validate(&spec["parameters"], args, 0).map_err(Malformed)?;
             args.to_string()
         };

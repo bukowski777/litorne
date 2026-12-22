@@ -86,8 +86,36 @@ fn escape_gemma_controls_without_losing_replay_or_tool_markup() {
             .contains("<\u{200b}mask>🪶</mask> <\u{200b}|channel>thought")
     );
     assert_eq!(r["input"][2]["output"], "<mask>🪶</mask> <|channel>thought");
-    r["input"][2]["output"] = include_str!("request.rs").into();
-    assert!(translate(&r, None).is_ok());
+    for source in [include_str!("request.rs"), include_str!("markers.rs")] {
+        r["input"][2]["output"] = source.into();
+        let content = &translate(&r, None).unwrap().body["messages"][3]["content"];
+        assert!(!content.as_str().unwrap().contains("<mask>"));
+    }
+}
+
+#[test]
+fn restore_only_reserved_markers_in_generated_tool_payloads_before_validation() {
+    let tools = Tools::from_request(&json!({"tools":[
+        {"type":"function", "name":"lookup", "parameters":{"type":"object","properties":{
+            "q":{"type":"string","const":"<mask>"}
+        }}},
+        {"type":"custom","name":"edit"}
+    ]}))
+    .unwrap();
+    let raw = r#"<tool_call>{"name":"lookup","arguments":{"q":"<\u200Bmask>","nested":[{"value":"<\u200b|turn>"}]}}</tool_call>"#;
+    let call = tools.parse(raw).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&call.data).unwrap(),
+        json!({"q":"<mask>","nested":[{"value":"<|turn>"}]})
+    );
+    let raw = r#"<tool_call>{"name":"edit","input":"<\u200bmask><\u200b|\"|> <\u200bsvg> a\u200bb <\u200bmasking>"}</tool_call>"#;
+    assert_eq!(
+        tools.parse(raw).unwrap().data,
+        "<mask><|\"|> <\u{200b}svg> a\u{200b}b <\u{200b}masking>"
+    );
+    let collision =
+        r#"<tool_call>{"name":"lookup","arguments":{"<mask>":1,"<\u200bmask>":2}}</tool_call>"#;
+    assert!(tools.parse(collision).is_err());
 }
 
 fn replay() -> Value {

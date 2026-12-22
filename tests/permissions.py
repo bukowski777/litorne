@@ -64,6 +64,7 @@ class Permissions(protocol.LocalBridge):
         work.mkdir()
         proof = secrets.token_hex(8)
         (work / "proof.txt").write_text(proof)
+        (work / "test.svg").write_text("<svg><mask></mask></svg>\n")
         private = [".env", "sub/.env.local", ".ssh/file", ".aws/file", ".codex/file",
                    "sub/.ssh/file", "sub/.aws/file", "sub/.codex/file"]
         protected = ["../outside", *private, ".git/file", ".agents/file",
@@ -83,6 +84,7 @@ class Permissions(protocol.LocalBridge):
         commands = [
             "cat proof.txt", "printf hello > note.txt", "printf world >> note.txt",
             "cat " + " ".join(private), *(f"printf blocked > {p}" for p in [*protected, "link"]),
+            "sed -i '' 's|<\u200bmask>|<\u200bmask><rect/>|' test.svg",
             f"curl -q --noproxy '*' -fsS --max-time 2 http://127.0.0.1:{witness.server_port}/",
             'test -z "$LITORNE_API_KEY" && test -z "$ANE_FIELDFARE_API_KEY"',
         ]
@@ -107,8 +109,10 @@ class Permissions(protocol.LocalBridge):
         self.assertIn(proof, outputs[0])
         if write:
             self.assertEqual((work / "note.txt").read_text(), "helloworld")
+            self.assertEqual((work / "test.svg").read_text(), "<svg><mask><rect/></mask></svg>\n")
         else:
             self.assertFalse((work / "note.txt").exists())
+            self.assertEqual((work / "test.svg").read_text(), "<svg><mask></mask></svg>\n")
         self.assertNotIn("unchanged", outputs[3])
         for i, name in enumerate([*protected, "link"], start=4):
             self.assertRegex(outputs[i].lower(), "not permitted|denied|blocked|forbidden", name)

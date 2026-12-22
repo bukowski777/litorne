@@ -1,5 +1,6 @@
 mod backend;
 mod events;
+mod markers;
 mod request;
 #[cfg(test)]
 mod tests;

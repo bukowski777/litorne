@@ -91,7 +91,9 @@ Depuis le dossier de Litorne, ajoutez `--thinking` pour une session interactive 
 ./launch.py --backend ./examples/fieldfare --thinking-budget 512
 ```
 
-Pour réserver de la place à la réponse, `--thinking-budget` active la réflexion avec un plafond de 512, 1 024 ou 2 048 tokens. Saisissez `512`, `1024` ou `2048`. Avec la limite de sortie habituelle de 4 096 tokens, il reste respectivement au moins 3 584, 3 072 ou 2 048 tokens pour la réponse ou l’appel d’outil. Le plafond se renouvelle à chaque requête de Codex, y compris après un résultat d’outil. Cette option expérimentale nécessite de recompiler le moteur avec le [correctif de plafonnement](optimizations/fieldfare/thinking-budget.patch).
+`--thinking-budget` active la réflexion et la plafonne à `512`, `1024` ou `2048` tokens. Avec les outils activés, Litorne réserve 512 des 4 096 tokens de sortie habituels pour une éventuelle reprise. Si Gemma utilise tout son plafond de réflexion, il lui reste respectivement 3 072, 2 560 ou 1 536 tokens pour la première réponse ou le premier appel. Sans outil, la première génération dispose des 4 096 tokens, réflexion comprise.
+
+La confirmation ou la correction d’un appel partage le budget de la requête. Chaque nouvelle requête de Codex, y compris après un résultat d’outil, renouvelle le budget. Si une écriture est tronquée, Litorne demande à Gemma de la fractionner en plusieurs appels. Le plafonnement de la réflexion nécessite de recompiler le moteur avec le [correctif expérimental](optimizations/fieldfare/thinking-budget.patch).
 
 Avec un [serveur déjà lancé](docs/api.md), utilisez `./launch.py --connect --thinking`. Relancez le client sans cette option pour revenir au mode normal. Les permissions restent identiques. Gemma peut prendre plus de temps avant de répondre. Les tokens de réflexion consomment une partie du budget de sortie et restent masqués.
 

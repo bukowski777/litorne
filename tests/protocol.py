@@ -437,6 +437,21 @@ class TestBridge(LocalBridge):
                 self.assertTrue(error["message"])
                 self.assertEqual(len(self.mock.received), 2)
 
+    def test_plain_confirmation_finishes_only_the_visible_introduction(self):
+        intro = "Voici un exemple d’appel :"
+        self.mock.replies = [intro + "\n" + CALL, "There is no tool to call."]
+        events = self.events(tools=[TOOL])
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(len(self.mock.received), 2)
+        self.assertFalse(any("function_call" in e["type"] for e in events))
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), intro)
+        result = events[-1]["response"]
+        self.assertEqual(result["usage"]["output_tokens"], 8)
+        self.assertEqual(result["timings"]["model_requests"], 2)
+        self.assertEqual([o["type"] for o in result["output"]], ["message"])
+        self.assertEqual(result["output"][0]["content"][0]["text"], intro)
+        self.assertNotIn("There is no tool", json.dumps(events))
+
     def test_streamed_repeated_mixed_call_fails_without_emitting_a_call(self):
         self.mock.replies = [MIXED, MIXED, CALL]
 
@@ -485,7 +500,7 @@ class TestBridge(LocalBridge):
         for first, retry, count in [
                 (broken, broken, 2), (broken, CALL.replace("3", "4"), 2),
                 (broken, MIXED, 2), (broken, "No call", 2),
-                (broken.replace("lookup", "unknown"), CALL, 1)]:
+                (broken.replace("lookup", "unknown"), CALL.replace("lookup", "unknown"), 2)]:
             with self.subTest(first=first, retry=retry):
                 self.mock.received = []
                 self.mock.replies = [first, retry]
@@ -541,7 +556,6 @@ class TestBridge(LocalBridge):
                 (CALL.replace(">{", "{", 1)[:-1], "incomplete", "stop"),
                 (CALL[:-3], "incomplete", "stop"),
                 (CALL[:30], "incomplete", "stop"),
-                (CALL[:30], "incomplete", "length"),
                 (CALL.replace("3", "oops"), "json", "stop")]:
             with self.subTest(problem=problem, reason=reason):
                 self.mock.received, self.mock.replies = [], [invalid, CALL]
@@ -563,7 +577,41 @@ class TestBridge(LocalBridge):
                 self.assertNotIn("private", hint)
                 self.assertNotIn(CALL, hint)
 
-    def test_truncation_at_the_output_limit_cannot_spend_more_tokens(self):
+    def test_truncated_write_uses_the_reserved_budget_to_request_a_smaller_chunk(self):
+        for total, reserve in [(4096, 512), (1024, 256)]:
+            with self.subTest(total=total):
+                first = total - reserve
+                self.mock.received = []
+                self.mock.chunks = [['<tool_call>{"name":"edit","input":"private fragment' + ' data' * (first - 20)],
+                                    ['<tool_call>{"name":"edit","input":"first chunk"}</tool_call>']]
+                self.mock.finish = ["length", "stop"]
+                self.mock.usages = [{"prompt_tokens": 9, "completion_tokens": n, "total_tokens": 9 + n}
+                                    for n in (first, reserve)]
+                events = self.events(tools=[{"type": "custom", "name": "edit"}], max_output_tokens=total)
+                self.assertEqual([r[2]["max_tokens"] for r in self.mock.received], [first, reserve])
+                hint = self.mock.received[1][2]["messages"][-1]["content"]
+                self.assertIn("chunk", hint)
+                self.assertIn(f"{reserve} tokens", hint)
+                self.assertIn("lines", hint)
+                self.assertNotIn("private fragment", hint)
+                self.assertNotIn("private fragment", json.dumps(events))
+                self.assertEqual(events[-1]["type"], "response.completed")
+                result = events[-1]["response"]
+                self.assertEqual(result["usage"]["output_tokens"], total)
+                self.assertEqual([o["input"] for o in result["output"]], ["first chunk"])
+
+    def test_second_truncation_stops_without_a_partial_call(self):
+        self.mock.replies = [CALL[:30], CALL[:20]]
+        self.mock.finish = ["length", "length"]
+        self.mock.usages = [{"prompt_tokens": 9, "completion_tokens": n, "total_tokens": 9 + n}
+                            for n in (768, 256)]
+        events = self.events(tools=[TOOL], max_output_tokens=1024)
+        self.assertEqual(len(self.mock.received), 2)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertIn("output limit", events[-1]["response"]["error"]["message"])
+        self.assertEqual(events[-1]["response"]["output"], [])
+
+    def test_tiny_output_limit_cannot_spend_more_tokens(self):
         self.mock.replies = [CALL[:30], CALL]
         self.mock.finish = ["length", "stop"]
         events = self.events(tools=[TOOL], max_output_tokens=4)
@@ -590,7 +638,7 @@ class TestBridge(LocalBridge):
         denied = '<tool_call>{"name":"exec_command","arguments":{"sandbox_permissions":"require_escalated"}}</tool_call>'
         bad = CALL.replace("3", '"private"')
         for first, retry, limit, count in [
-                (denied, CALL, 20, 1), (CALL.replace("lookup", "unknown"), CALL, 20, 1),
+                (denied, CALL, 20, 1), (denied.replace("exec_command", "read_file"), CALL, 20, 1),
                 (bad, CALL, 4, 1), (bad, CALL, 6, 2), (bad, denied, 20, 2),
                 (bad, MIXED, 20, 2), (bad, bad, 20, 2), (bad, CALL + CALL, 20, 2)]:
             with self.subTest(first=first, retry=retry, limit=limit):
@@ -623,13 +671,48 @@ class TestBridge(LocalBridge):
                 self.assertEqual(response["output"][0]["content"][0]["text"], reply)
                 self.assertEqual(len(self.mock.received), 1)
 
-    def test_forbidden_truncated_or_over_budget_calls_fail_before_confirmation(self):
+    def test_repair_after_prose_never_streams_the_rejected_proposal(self):
+        for invalid, problem in [(CALL + CALL, "multiple"), (CALL.replace("3", '"private"'), "integer"),
+                                 (CALL[:-2], "incomplete"), (CALL.replace(">{", "{", 1)[:-2], "incomplete")]:
+            with self.subTest(problem=problem):
+                self.mock.received = []
+                self.mock.replies = ["Je vérifie :\n" + invalid, CALL]
+                events = self.events(tools=[TOOL])
+                self.assertEqual(events[-1]["type"], "response.completed")
+                self.assertEqual(len(self.mock.received), 2)
+                hint = self.mock.received[1][2]["messages"][-1]["content"]
+                self.assertIn(problem, hint.lower())
+                self.assertNotIn("private", hint)
+                self.assertNotIn("<tool_call", json.dumps(events))
+                result = events[-1]["response"]
+                self.assertEqual([o["type"] for o in result["output"]], ["message", "function_call"])
+                self.assertEqual(result["output"][0]["content"][0]["text"], "Je vérifie :")
+                self.assertEqual(json.loads(result["output"][1]["arguments"]), {"n": 3})
+
+    def test_unknown_tool_retries_with_only_enabled_names_but_disabled_tool_is_final(self):
+        hidden = dict(TOOL, name="disabled")
+        unknown = '<tool_call>{"name":"read_file","arguments":{"path":"private.txt"}}</tool_call>'
+        for prefix, choice in [("", {"type": "function", "name": "lookup"}), ("Je lis :\n", "auto")]:
+            with self.subTest(prefix=prefix):
+                self.mock.received, self.mock.replies = [], [prefix + unknown, CALL]
+                result = self.response(tools=[TOOL, hidden], tool_choice=choice)
+                self.assertEqual(result["output"][-1]["name"], "lookup")
+                first, second = [r[2]["messages"] for r in self.mock.received]
+                self.assertEqual(first[:-1], second[:-1])
+                hint = second[-1]["content"]
+                self.assertIn("lookup", hint)
+                self.assertEqual("disabled" in hint, choice == "auto")
+                self.assertNotIn("read_file", hint)
+                self.assertNotIn("private.txt", hint)
+        self.mock.received, self.mock.replies = [], [CALL.replace("lookup", "disabled"), CALL]
+        status, _ = request(body(tools=[TOOL, hidden], tool_choice={"type": "function", "name": "lookup"}))
+        self.assertEqual(status, 502)
+        self.assertEqual(len(self.mock.received), 1)
+
+    def test_incomplete_or_over_budget_calls_fail_before_confirmation(self):
         for reply, finish, limit in [
-                (MIXED.replace("lookup", "unadvertised"), "stop", 100),
-                (MIXED[:-2], "stop", 100),
                 (MIXED, "length", 100),
-                (MIXED, "stop", 4),
-                (MIXED + CALL, "stop", 100)]:
+                (MIXED, "stop", 4)]:
             with self.subTest(finish=finish, limit=limit, reply=reply[-28:]):
                 self.mock.reply, self.mock.received, self.mock.finish = reply, [], finish
                 status, raw = request(body(tools=[TOOL], max_output_tokens=limit))

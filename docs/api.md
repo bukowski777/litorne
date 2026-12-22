@@ -46,11 +46,15 @@ Use `./launch.py --connect --thinking-budget 512` for a capped session. The cap 
 
 The first generation and any tool confirmation or retry share both limits. When fewer than four hidden tokens fit, the second pass runs in normal mode. A subsequent Responses request starts a new budget. The bridge checks the engine counters before completing the response or releasing a tool call. Streaming clients should check the terminal event before using any partial text.
 
+With tools enabled, Litorne subtracts the configured thinking cap from the output limit to size a reserve. It takes one quarter of that remainder, rounded down, up to 512 tokens. If that would leave fewer than 32 tokens in reserve, it sets aside nothing. With the default limit of 4,096 and any supported cap, the first pass can spend 3,584 tokens including reasoning, even if it ends up answering in prose. A second pass may use everything the first pass left unspent. Requests without tools or with `tool_choice: "none"` keep the full first-pass limit.
+
 Only capped routes guard against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, the bridge asks for a different action and rejects a third identical call. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
 
 The engine removes the private channel before sending text to the bridge. Only the final answer can request a tool. Hidden tokens, including the channel delimiters, count toward `max_output_tokens` and appear in `usage.output_tokens_details.reasoning_tokens` across both passes. If the budget runs out before an answer, the request fails. Keep private reasoning out of the history. Switching modes changes the prompt prefix and can reduce cache reuse.
 
-File contents can include Gemma control markers such as `<mask>` or `<|turn>`. The bridge inserts a zero-width space (U+200B) after the opening `<` of each reserved marker in the copy sent to Fieldfare. This applies to every message, including tool descriptions and results. The source file and the client's history stay unchanged. A model quoting the text can reproduce the invisible character, so check exact file content with a tool.
+File contents can include Gemma control markers such as `<mask>` or `<|turn>`. The bridge inserts a zero-width space (U+200B) after the opening `<` of each reserved marker in the copy sent to Fieldfare. This applies to every message, including tool descriptions and results. The source file and the client's history stay unchanged.
+
+When Gemma copies such a marker into function arguments or custom tool input, Litorne removes that space after JSON decoding and before validation, comparison and dispatch. It preserves unrelated zero-width spaces. An intentional U+200B in that exact position in a reserved marker is indistinguishable from the bridge's escape. Ordinary answer text is unchanged.
 
 Starting with v0.2.1, authenticated `GET /v1/models` responses include an optional `X-Litorne-Session` header. This random identifier is constant for one bridge process and grants no access. The launcher uses it to scope the temporary path for sequential `--connect` clients. A new bridge starts a new scope. Standalone launches start a fresh engine and an isolated client as before.
 
@@ -84,17 +88,21 @@ A client can declare a function with a JSON object schema. The snippet below use
 }
 ```
 
-Litorne returns at most one validated call per turn. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Unknown or disabled tools, privilege overrides and blocked shell repetitions fail without a retry. With `none`, markup stays literal.
+Litorne returns at most one validated call per turn. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Declared tools disabled by the selector, privilege overrides and blocked shell repetitions fail without a retry. With `none`, markup stays literal.
 
 ### Malformed standalone calls
 
-If the model returns multiple blocks, invalid JSON, a schema mismatch or a truncated standalone call, Litorne can ask it to generate one new call. The retry receives the original history and a short diagnostic without the rejected output. Only a complete, independently validated standalone call can reach the client. A second failure or an exhausted output budget ends the request. Invalid client history and interrupted HTTP streams do not trigger this retry.
+Multiple blocks, invalid JSON, a schema mismatch or an incomplete call can trigger one new generation. This also applies after an introduction. If the model proposes an unknown tool, the diagnostic lists only enabled names. The retry receives the original history and the diagnostic without the rejected output. Only a complete, independently validated standalone call can reach the client. A second failure or an exhausted output budget ends the request. Invalid client history and interrupted HTTP streams do not trigger this retry.
+
+When the first pass reaches its output limit during a call, Litorne tells the model how many tokens remain and asks it to split large writes into small chunks. The client must execute each accepted call and return its result before the next request. The bridge never writes partial arguments to disk or schedules additional calls on its own.
 
 The bridge makes at most one extra generation per request. A retry, confirmation or repeated-command warning goes at the end of the last user message so the original prompt remains a common prefix. Usage totals include both generations and `timings.model_requests` is 2 when a second pass succeeds.
 
 ### When a model writes an introduction before a tool call
 
-In automatic mode, a complete trailing call on its own line after prose needs confirmation, even after a colon such as in “Je lis le fichier :”. Litorne holds back the markup and requests a separate generation from the original history, without adding the proposed call to it. Only a matching standalone result with the same validated name and arguments can become a call. A mismatch or malformed proposal after prose fails the response. Inline examples, fenced blocks and explicit labels such as `Example:` or `Exemple :` stay as text.
+In automatic mode, a valid trailing call on its own line after prose needs confirmation, even after a colon such as in “Je lis le fichier :”. Litorne holds back the markup and requests a separate generation from the original history, without adding the proposed call to it. Only a matching standalone result with the same validated name and arguments can become a call. A different call, a second mixed response or an invalid confirmation fails the response. Inline examples, fenced blocks and explicit labels such as `Example:` or `Exemple :` stay as text.
+
+If the confirmation is a normal text answer, the turn completes with just the introduction the client already saw. Neither the proposed call nor the second answer is displayed. This fallback requires visible text from the first pass.
 
 On confirmation, the response contains the introductory message at output index 0 and the call at index 1. Clients should examine the entire output list. A confirmation can add latency. Litorne never schedules background work after the turn ends.
 

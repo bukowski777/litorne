@@ -25,6 +25,17 @@ impl Thinking {
         }
     }
 
+    fn first_limit(self, total: u64, tools_active: bool) -> u64 {
+        // Never take space from a requested thinking cap. Keep tiny requests
+        // intact when the reserve would not fit even a short tool call.
+        let reserve = (total.saturating_sub(self.budget().unwrap_or(0)) / 4).min(512);
+        if tools_active && reserve >= 32 {
+            total - reserve
+        } else {
+            total
+        }
+    }
+
     fn confirmation(self, hidden: u64, remaining: u64) -> Self {
         let Self::Capped(cap) = self else { return self };
         // Gemma's empty thought frame itself takes four tokens.
@@ -62,26 +73,34 @@ pub async fn generate(
     events: &mut Events,
     thinking: Thinking,
 ) -> Check<Value> {
+    let total = body["max_tokens"].as_u64().ok_or("Missing output budget")?;
+    body["max_tokens"] = thinking.first_limit(total, events.tools_active()).into();
     let (reason, usage, timings) = stream(key, &body, events, thinking).await?;
     if let Some(request) = events.pending_call()? {
-        // Never feed the model its candidate. Only a malformed standalone call
-        // can be regenerated without an exact match.
+        // Never feed the model its candidate. Only a malformed call can be
+        // regenerated without an exact match.
         if reason != "stop" && !(reason == "length" && matches!(request, Retry::Repair(_))) {
             return Err("Incomplete tool request");
         }
         let (_, used_tokens) = Events::counts(&usage, &timings)?;
-        let left = body["max_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_sub(used_tokens);
+        let left = total.saturating_sub(used_tokens);
         if left == 0 {
             return Err("No output budget left to retry the tool call");
         }
         body["max_tokens"] = Value::from(left);
-        let hint = match &request {
+        let mut hint = match &request {
             Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
             Retry::Repair(problem) => format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text."),
         };
+        if reason == "length" {
+            let lines = (left / 32).clamp(1, 16);
+            hint.push_str(&format!(
+                " The previous call hit the output limit. This call has {left} tokens. \
+                 For a large write, send ONLY the next chunk of at most {lines} complete lines. \
+                 Close the JSON and </tool_call> immediately after that chunk. \
+                 Preserve prior work and wait for the result before continuing."
+            ));
+        }
         append_hint(
             body["messages"].as_array_mut().ok_or("Missing messages")?,
             &hint,
@@ -95,9 +114,6 @@ pub async fn generate(
                 || stats["reasoning_forced"] == true)
         {
             return Err("Unexpected reasoning in a normal tool confirmation");
-        }
-        if used["completion_tokens"].as_u64().is_some_and(|n| n > left) {
-            return Err("Tool confirmation exceeded the remaining output budget");
         }
         events.verify(request, retry, &stop, &used, &stats)?;
         return events.finish(&stop, &usage, &timings).await;
@@ -175,9 +191,7 @@ async fn stream(
                 let data = data.trim_ascii();
                 if data == b"[DONE]" {
                     thinking.check(&timings)?;
-                    if thinking.budget().is_some()
-                        && usage["completion_tokens"].as_u64() > body["max_tokens"].as_u64()
-                    {
+                    if usage["completion_tokens"].as_u64() > body["max_tokens"].as_u64() {
                         return Err("Fieldfare exceeded the output budget");
                     }
                     return Ok((finish.ok_or(BAD)?, usage, timings));
@@ -219,6 +233,15 @@ async fn stream(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reserve_applies_only_to_tools_and_leaves_thinking_and_answer_space() {
+        assert_eq!(Thinking::Off.first_limit(4096, false), 4096);
+        assert_eq!(Thinking::Off.first_limit(4096, true), 3584);
+        assert_eq!(Thinking::Capped(512).first_limit(1024, true), 896);
+        assert_eq!(Thinking::Capped(512).first_limit(513, true), 513);
+        assert_eq!(Thinking::On.first_limit(100, true), 100);
+    }
 
     #[test]
     fn confirmations_share_the_cap_and_always_leave_output_space() {
