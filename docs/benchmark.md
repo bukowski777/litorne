@@ -29,13 +29,13 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
-## Unreleased: task success
+## v0.3.0: task success
 
 [`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
 
 On 22 December 2026 we ran it on a 24 GB M5 Pro with Codex CLI 0.179.0 and the unchanged M5 engine. Ten more tasks, never used to choose a setting, served as a control.
 
-| Per pass | `fb62154` | This version |
+| Per pass | `fb62154` | v0.3.0 candidate (before review fixes) |
 | --- | ---: | ---: |
 | Tasks passed, of 24 | 10 | **19** |
 | Control tasks passed, of 10 | 1 | **6** |

@@ -2,13 +2,12 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Grive litorne stylisée, avec un chevron sur l’aile et trois taches reliées sur le poitrail">
 </p>
 
-<h1 align="center">Litorne v0.2.1</h1>
+<h1 align="center">Litorne v0.3.0</h1>
 
 <p align="center"><strong>Utilisez Gemma 4 26B-A4B Instruct en 4 bits dans Codex CLI sur un Mac Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-source.zip">Télécharger les sources (ZIP)</a> ·
-  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Notes de version</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">Versions publiées</a> ·
   <a href="#démarrage">Démarrage</a> ·
   <a href="#activer-thinking-à-la-demande">Thinking</a> ·
   <a href="#autoriser-les-modifications">Écriture</a> ·
@@ -35,6 +34,10 @@ Sur les exercices de programmation de LiveCodeBench v6, [Google publie 77,1 %](h
 
 ## Performances dans Codex sur Apple M5
 
+Dans la v0.3.0, Gemma écrit les [commandes shell en texte brut](docs/api.md#raw-shell-commands). Sur un M5 Pro de 24 Go, la [version évaluée](docs/benchmark.md#v030-task-success) a réussi **19 tâches sur 24** contre 10 et **6 témoins sur 10** contre 1. Chaque version a été évaluée une seule fois, avec le même moteur Fieldfare.
+
+### Résultats historiques de la v0.2.1
+
 Sur un Mac de 32 Go alimenté sur secteur, en mode normal, la v0.2.1 a dépassé 50 tok/s sur **7 des 9 tours** en lecture seule. Les 18 lectures de fichier des deux versions ont réussi.
 
 | Mesure par tour | v0.2.0 | v0.2.1 |
@@ -56,7 +59,7 @@ Si vous avez déjà compilé le [profil M5](optimizations/README.md) pour la v0.
 
 ## Démarrage
 
-Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Avec le [ZIP de la v0.2.1](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), ouvrez le dossier extrait et exécutez uniquement la dernière commande. Pour la branche principale, exécutez le bloc entier.
+Pour essayer ce profil expérimental, installez séparément [Codex CLI, Fieldfare et les fichiers du modèle](docs/setup.md#what-you-need). Utilisez une version stable de Rust compatible avec l’édition 2024. Si vous avez déjà extrait les sources de la v0.3.0, exécutez uniquement la dernière commande dans le dossier extrait.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -81,7 +84,7 @@ cd /chemin/vers/le/projet
 
 ## Activer Thinking à la demande
 
-**Version de développement uniquement.** Le ZIP v0.2.1 et son moteur restent en mode normal. Pour utiliser Thinking, compilez la passerelle actuelle et le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
+Pour utiliser Thinking avec Litorne v0.3.0, compilez le [profil M5 avec le correctif Thinking](optimizations/README.md), puis [reliez ce serveur](docs/setup.md#link-your-installation).
 
 Depuis le dossier de Litorne, ajoutez `--thinking` pour une session interactive ou pour une seule question.
 

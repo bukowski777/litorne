@@ -2,13 +2,12 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Litorne, a fieldfare with a chevron on its wing and three connected breast spots">
 </p>
 
-<h1 align="center">Litorne v0.2.1</h1>
+<h1 align="center">Litorne v0.3.0</h1>
 
 <p align="center"><strong>Run 4-bit Gemma 4 26B-A4B Instruct locally in Codex CLI on Apple Silicon.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-source.zip">Download source ZIP</a> ·
-  <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Release notes</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">Published releases</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#enable-thinking-on-demand">Thinking</a> ·
   <a href="#project-edits">Project edits</a> ·
@@ -35,6 +34,10 @@ On LiveCodeBench v6 programming problems, [Google reports 77.1%](https://deepmin
 
 ## Codex performance on Apple M5
 
+In v0.3.0, Gemma writes [shell commands as plain text](docs/api.md#raw-shell-commands). On a 24 GB M5 Pro, the [tested build](docs/benchmark.md#v030-task-success) passed **19 of 24 tasks** (up from 10) and **6 of 10 controls** (up from 1). Each build ran once with the same Fieldfare engine.
+
+### Historical v0.2.1 results
+
 In normal mode on a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns**. All 18 file reads across both versions succeeded.
 
 | Per-turn metric | v0.2.0 | v0.2.1 |
@@ -56,7 +59,7 @@ If you already built the [M5 profile](optimizations/README.md) for v0.2.0, you c
 
 ## Quick start
 
-To try this experimental setup, install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you downloaded the [v0.2.1 ZIP](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), run just the last command inside the extracted folder. For the main branch, run the full block.
+To try this experimental setup, install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you already extracted the v0.3.0 sources, run just the last command inside the extracted folder.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -81,7 +84,7 @@ cd /path/to/your/project
 
 ## Enable Thinking on demand
 
-**Development build only.** The v0.2.1 ZIP and its engine support normal mode. To use Thinking, build the current bridge and the [M5 profile with the Thinking patch](optimizations/README.md), then [link the new server](docs/setup.md#link-your-installation).
+To use Thinking with Litorne v0.3.0, build the [M5 profile with the Thinking patch](optimizations/README.md), then [link the new server](docs/setup.md#link-your-installation).
 
 From the Litorne checkout, add `--thinking` for an interactive session or a single question.
 
