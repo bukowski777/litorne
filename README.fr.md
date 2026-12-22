@@ -68,7 +68,11 @@ cd /chemin/vers/le/projet
 
 ## Utiliser des outils MCP
 
-Ajoutez `--mcp-config "$HOME/.config/litorne/mcp.json"` au lancement du client ou à `--connect`. [Configurez les serveurs de confiance](docs/setup.md#connect-mcp-tools) et vérifiez la liste avec `/mcp verbose`. Chaque outil autorisé peut agir sans confirmation, même en dehors du bac à sable des commandes. Sans cette option ou avec `--no-mcp`, MCP reste désactivé.
+**Aucun serveur externe n’est activé par défaut.** Litorne ne reprend pas les serveurs de votre configuration [Codex CLI](https://github.com/openai/codex). Pour la v0.4.0, le seul serveur documentaire validé de bout en bout est [OpenZIM MCP](https://github.com/cameronrye/openzim-mcp) 3.5.2, installé séparément pour **Alexandrie**. Cette bibliothèque locale utilise [python-libzim](https://github.com/openzim/python-libzim) pour consulter des archives ZIM hors ligne.
+
+Le profil Alexandrie utilisé pour les essais autorise huit outils en lecture seule. Litorne peut utiliser plusieurs serveurs dans une même session. Chaque autre serveur doit être [configuré et testé séparément](docs/setup.md#connect-mcp-tools).
+
+Créez votre fichier de configuration, puis ajoutez `--mcp-config "$HOME/.config/litorne/mcp.json"` au lancement du client ou à `--connect`. Vérifiez les connexions avec `/mcp verbose`. Chaque outil autorisé peut agir sans confirmation, même en dehors du bac à sable des commandes. Utilisez `--no-mcp` pour désactiver explicitement les serveurs externes.
 
 Codex peut aussi afficher `codex_tui` dans `/mcp`, même avec `--no-mcp`. Ce serveur interne gère les conversations. Litorne masque ses outils à Gemma.
 
