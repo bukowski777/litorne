@@ -203,6 +203,7 @@ def read_mcp(path):
                 raise ValueError(f"Invalid MCP server #{index}. {hint}")
 
         require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name), "Check the server name.")
+        require(name != "codex_tui", "The server name codex_tui is reserved by Codex.")
         require(isinstance(server, dict), "Expected an object.")
         common = {"enabled", "required", "enabled_tools", "disabled_tools", "startup_timeout_sec",
                   "tool_timeout_sec", "output_token_limit"}

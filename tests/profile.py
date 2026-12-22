@@ -183,6 +183,7 @@ class Profile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "config.json"
             for bad in ["synthetic-secret", '{"hooks":{}}', '{"mcp_servers":{},"mcp_servers":{}}',
+                        '{"mcp_servers":{"codex_tui":{"command":"/bin/test","enabled_tools":["read"]}}}',
                         *[json.dumps({"mcp_servers": {"docs": {"command": "/bin/test",
                           "enabled_tools": ["read"], **opts}}}) for opts in [
                             {"enabled_tools": []}, {"enabled": "false"}, {"env_vars": ["HOME"]},

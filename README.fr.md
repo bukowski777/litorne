@@ -70,6 +70,8 @@ cd /chemin/vers/le/projet
 
 Ajoutez `--mcp-config "$HOME/.config/litorne/mcp.json"` au lancement du client ou à `--connect`. [Configurez les serveurs de confiance](docs/setup.md#connect-mcp-tools) et vérifiez la liste avec `/mcp verbose`. Chaque outil autorisé peut agir sans confirmation, même en dehors du bac à sable des commandes. Sans cette option ou avec `--no-mcp`, MCP reste désactivé.
 
+Codex peut aussi afficher `codex_tui` dans `/mcp`, même avec `--no-mcp`. Ce serveur interne gère les conversations. Litorne masque ses outils à Gemma.
+
 ## Réutiliser le cache KV
 
 Démarrez un [serveur local avec `--serve`](docs/api.md), puis utilisez `--connect` depuis le même projet avec les mêmes permissions. Chaque client reçoit un dossier vide au même emplacement. Le début du prompt reste stable et Fieldfare peut réutiliser les calculs précédents. Une session concurrente reçoit un chemin distinct. Un lancement autonome démarre son propre moteur.

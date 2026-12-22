@@ -760,11 +760,34 @@ fn catalog() -> Value {
 }
 
 #[test]
+fn mcp_hides_codex_thread_management() {
+    let mut r = catalog();
+    r["tools"][2]["name"] = "mcp__codex_tui".into();
+    r["tools"][2]["tools"][0]["name"] = "create_thread".into();
+    let t = Tools::from_request(&r).unwrap();
+    assert_eq!(t.enabled_names(), "mcp__a.find.v2-x");
+    assert!(
+        t.instructions()
+            .contains("MCP servers with callable tools: a\n")
+    );
+    assert!(!t.instructions().contains("create_thread"));
+    let raw = r#"<tool_call>{"name":"mcp__codex_tui.create_thread","arguments":{}}</tool_call>"#;
+    assert!(t.parse(raw).is_err());
+    r["tool_choice"] =
+        json!({"type":"function","namespace":"mcp__codex_tui","name":"create_thread"});
+    assert!(Tools::from_request(&r).is_err());
+}
+
+#[test]
 fn mcp_selects_exact_declared_functions() {
     let mut r = catalog();
     let raw = r#"<tool_call>{"name":"mcp__a.find.v2-x","arguments":{}}</tool_call>"#;
     let t = Tools::from_request(&r).unwrap();
     assert_eq!(t.enabled_names(), "mcp__a.find.v2-x, mcp__b.find.v2-x");
+    assert!(
+        t.instructions()
+            .contains("MCP servers with callable tools: a, b\n")
+    );
     assert!(t.parse(raw).is_ok());
     for name in ["mcp__c", "message_user", "mcp__a.fake"] {
         assert!(t.parse(&raw.replace("mcp__a", name)).is_err());
@@ -772,6 +795,10 @@ fn mcp_selects_exact_declared_functions() {
     assert!(t.parse(&raw.replace("{}", r#"{"x":0}"#)).is_err());
     r["tool_choice"] = json!({"type":"function","namespace":"mcp__b","name":"find.v2-x"});
     let t = Tools::from_request(&r).unwrap();
+    assert!(
+        t.instructions()
+            .contains("MCP servers with callable tools: b\n")
+    );
     assert!(matches!(t.parse(raw), Err(CallError::Blocked(_))));
     assert!(t.parse(&raw.replace("mcp__a", "mcp__b")).is_ok());
     r["tools"][2]["tools"][0]["enabled"] = false.into();

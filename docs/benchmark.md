@@ -42,7 +42,7 @@ On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 
 | One server, eight tools | 60.05, 63.78, 68.05 | 63.78 | 16,663 / 16,427 |
 | Two servers, nine tools | 64.61, 73.55, 65.25 | 65.25 | 16,760 / 16,526 |
 
-The MCP tools were available but the task only called the shell. The larger catalog increased the context even with a warm cache. Client startup through the turn-start event took a median 0.25 s without MCP and 0.81 s with both servers. Output length and background load varied. Three samples cannot establish a speedup from adding a second server. The candidate measurements preceded final fixes to numeric equality in schema checks and rejection of disabled tools.
+The MCP tools were available but the task only called the shell. The larger catalog increased the context even with a warm cache. Client startup through the turn-start event took a median 0.25 s without MCP and 0.81 s with both servers. Output length and background load varied. Three samples cannot establish a speedup from adding a second server. The candidate measurements preceded final fixes to numeric equality and disabled tool handling, the exclusion of internal thread tools and a short list of callable servers added to the prompt.
 
 ## v0.3.0: task success
 

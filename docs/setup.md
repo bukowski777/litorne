@@ -73,6 +73,8 @@ print(json.dumps({"mcp_servers": {"math": {
 
 Look for a completed `mcp_tool_call` for `math` and a result containing `double=14`. In an interactive session, open `/mcp verbose` to check the connected servers and the actual tool list. A model's answer alone cannot establish that a call ran.
 
+Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This name is reserved. The bridge excludes its thread management functions and tells the model which servers have callable tools. Resource lists alone omit servers that only provide tools.
+
 - Pass `--mcp-config PATH` on each client, including standalone launches. Neither the personal file nor the global Codex configuration is imported automatically. Omitting the flag or specifying `--no-mcp` leaves MCP off. The two flags are mutually exclusive and apply only to clients.
 - Use a UTF-8 JSON object with one `mcp_servers` map (64 KiB, up to 32 servers). Python 3.9 can read it without a TOML package. The launcher validates a subset of [Codex settings](https://developers.openai.com/codex/mcp/) and supplies native CLI overrides to the isolated client, including under `exec --ignore-user-config`. Other settings and duplicate keys are errors.
 - For STDIO use an absolute `command`, optional string array `args` and optional `env_vars` such as `["LITORNE_MCP_DOCS_TOKEN"]`. For Streamable HTTP use `url` with HTTPS or loopback HTTP. Omit credentials, query and fragment. For bearer authentication use `"bearer_token_env_var": "LITORNE_MCP_DOCS_TOKEN"`. Supply the value separately in the launching environment. Only explicitly named, nonempty variables with the `LITORNE_MCP_` prefix and uppercase ASCII letters, digits or underscores are forwarded. Never put secrets in arguments, URLs or the file.
