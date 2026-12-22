@@ -104,7 +104,7 @@ class Permissions(protocol.LocalBridge):
         events = [json.loads(line) for line in client.stdout.splitlines()]
         self.assertEqual(events[-1]["type"], "turn.completed")
         self.assertEqual(len(self.mock.received), len(commands) + 1)
-        outputs = [json.loads(req["messages"][-1]["content"].split("\n", 1)[1])["output"]
+        outputs = [req["messages"][-1]["content"].split("\n", 1)[1]
                    for _, _, req in self.mock.received[1:]]
         self.assertIn(proof, outputs[0])
         if write:

@@ -1,5 +1,5 @@
 use crate::request::MODEL;
-use crate::tools::{Call, CallError, Check, OPEN, Tools};
+use crate::tools::{CLOSE, Call, CallError, Check, OPEN, Tools};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -439,7 +439,8 @@ impl Events {
 
     pub async fn finish(&mut self, reason: &str, usage: &Value, timings: &Value) -> Check<Value> {
         let incomplete = match reason {
-            "length" => true,
+            // Refuse a cut call. A complete one followed by another cut call is safe.
+            "length" => self.call.is_none() || self.text.trim_end().ends_with(CLOSE),
             "stop" => false,
             _ => return Err("Unexpected termination"),
         };

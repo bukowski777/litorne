@@ -125,7 +125,7 @@ TASKS = {
         "from recherche import chercher\nv=[1,3,5,7,9]\nassert [chercher(v,x) for x in v]==[0,1,2,3,4] and [chercher(v,x) for x in (0,4,10)]==[-1]*3 and chercher([],1)==-1"),
     "bug_shell_spaces": ({"compter.sh": "#!/bin/sh\n# Affiche le nombre total de lignes des fichiers .txt du dossier donné.\ntotal=0\nfor f in $(ls $1/*.txt); do\n  n=$(wc -l < $f)\n  total=$((total + n))\ndone\necho $total\n", "mes notes/a b.txt": "1\n2\n", "mes notes/c.txt": "3\n"},
         "compter.sh échoue quand le dossier ou les fichiers contiennent des espaces. Corrige le script.",
-        "import subprocess\nr=subprocess.run(['/bin/sh','compter.sh','mes notes'],capture_output=True,text=True)\nassert r.stdout.strip()=='3',r"),
+        "import pathlib,subprocess\nd=pathlib.Path('dossier neuf'); d.mkdir(exist_ok=True); (d/'a b.txt').write_text('1\\n2\\n'); (d/'c.txt').write_text('3\\n')\nr=subprocess.run(['/bin/sh','compter.sh','dossier neuf'],capture_output=True,text=True)\nassert r.stdout.strip()=='3',r"),
     "bug_other_module": ({"app.py": "from outils import normaliser\n\n\ndef cle(nom):\n    return normaliser(nom).replace(' ', '-')\n", "outils.py": "import unicodedata\n\n\ndef normaliser(texte):\n    texte = unicodedata.normalize('NFC', texte)\n    texte = ''.join(c for c in texte if not unicodedata.combining(c))\n    return texte.lower().strip()\n"},
         "cle('Crème Brûlée') devrait renvoyer 'creme-brulee' mais garde les accents. Corrige la cause, pas app.py.",
         "import pathlib\nfrom app import cle\nassert cle('Crème Brûlée')=='creme-brulee' and cle(' Été ')=='ete'\nassert 'normalize' not in pathlib.Path('app.py').read_text()"),

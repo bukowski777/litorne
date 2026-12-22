@@ -48,7 +48,7 @@ The first generation and any tool confirmation or retry share both limits. When 
 
 With tools enabled, Litorne subtracts the configured thinking cap from the output limit to size a reserve. It takes one quarter of that remainder, rounded down, up to 512 tokens. If that would leave fewer than 32 tokens in reserve, it sets aside nothing. With the default limit of 4,096 and any supported cap, the first pass can spend 3,584 tokens including reasoning, even if it ends up answering in prose. A second pass may use everything the first pass left unspent. Requests without tools or with `tool_choice: "none"` keep the full first-pass limit.
 
-Only capped routes guard against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, the bridge asks for a different action and rejects a third identical call. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
+Every route guards against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, ignoring the chunk ID and wall time that Codex adds, the bridge asks for a different action and rejects a third identical call. A cycle of two or three commands seen twice in a row with the same results is treated the same way. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
 
 The engine removes the private channel before sending text to the bridge. Only the final answer can request a tool. Hidden tokens, including the channel delimiters, count toward `max_output_tokens` and appear in `usage.output_tokens_details.reasoning_tokens` across both passes. If the budget runs out before an answer, the request fails. Keep private reasoning out of the history. Switching modes changes the prompt prefix and can reduce cache reuse.
 
@@ -59,7 +59,7 @@ When Gemma copies such a marker into function arguments or custom tool input, Li
 Starting with v0.2.1, authenticated `GET /v1/models` responses include an optional `X-Litorne-Session` header. This random identifier is constant for one bridge process and grants no access. The launcher uses it to scope the temporary path for sequential `--connect` clients. A new bridge starts a new scope. Standalone launches start a fresh engine and an isolated client as before.
 
 - Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. API clients supply their own instructions. The Codex model catalog is client-side.
-- Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 4,096 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
+- Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 8,192 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
 - `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.
 - Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported.
 
@@ -88,11 +88,29 @@ A client can declare a function with a JSON object schema. The snippet below use
 }
 ```
 
+### Raw shell commands
+
+Gemma often forgets to escape long commands inside JSON. When `exec_command` or `shell_command` is available, the instructions ask for the command as is:
+
+```text
+<tool_call>
+tee notes.txt <<'EOF'
+line 1
+EOF
+</tool_call>
+```
+
+The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past shell calls are replayed in the same raw format, other calls as JSON with `name` before `arguments`. Tool results are replayed as plain text marked as untrusted.
+
+If the model writes several raw commands at once, only the first complete one is returned. The others are dropped, since they were written before any result. Tags inside a here-document are file content.
+
+When `exec_command` is declared, `write_stdin` is offered only after a result reports a running session, because Gemma otherwise uses it to write files.
+
 Litorne returns at most one validated call per turn. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Declared tools disabled by the selector, privilege overrides and blocked shell repetitions fail without a retry. With `none`, markup stays literal.
 
 ### Malformed standalone calls
 
-Multiple blocks, invalid JSON, a schema mismatch or an incomplete call can trigger one new generation. This also applies after an introduction. If the model proposes an unknown tool, the diagnostic lists only enabled names. The retry receives the original history and the diagnostic without the rejected output. Only a complete, independently validated standalone call can reach the client. A second failure or an exhausted output budget ends the request. Invalid client history and interrupted HTTP streams do not trigger this retry.
+Raw line breaks and other control characters inside JSON strings are escaped before parsing. Multiple blocks, otherwise invalid JSON, a schema mismatch or an incomplete call can trigger one new generation. This also applies after an introduction. If the model proposes an unknown tool, the diagnostic lists only enabled names. The retry receives the original history and the diagnostic without the rejected output. Only a complete, independently validated standalone call can reach the client. A second failure or an exhausted output budget ends the request. Invalid client history and interrupted HTTP streams do not trigger this retry.
 
 When the first pass reaches its output limit during a call, Litorne tells the model how many tokens remain and asks it to split large writes into small chunks. The client must execute each accepted call and return its result before the next request. The bridge never writes partial arguments to disk or schedules additional calls on its own.
 

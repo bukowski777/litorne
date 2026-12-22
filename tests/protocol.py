@@ -215,7 +215,7 @@ class TestBridge(LocalBridge):
             path, auth, sent = self.mock.received[-1]
             self.assertEqual(path, f"/v1/chat/completions/thinking/{cap}")
             self.assertTrue(auth)
-            self.assertEqual(sent["max_tokens"], 4096)
+            self.assertEqual(sent["max_tokens"], 8192)
         self.assertEqual(len(self.mock.received), 3)
         self.assertEqual(request(body(), path="/v1/thinking/513/responses")[0], 404)
         self.mock.forced = None
@@ -282,11 +282,11 @@ class TestBridge(LocalBridge):
         self.assertNotIn("response.function_call_arguments", raw)
         self.assertEqual(len(self.mock.received), 1)
         messages = self.mock.received[0][2]["messages"]
-        self.assertNotIn("last two shell calls", messages[0]["content"])
+        self.assertNotIn("last shell calls were repeated", messages[0]["content"])
         self.assertEqual(messages[-1]["role"], "user")
         result, hint = messages[-1]["content"].rsplit("\n\n", 1)
         self.assertIn("same result", result)
-        self.assertIn("last two shell calls", hint)
+        self.assertIn("last shell calls were repeated", hint)
 
     def test_thinking_requires_the_engine_hidden_token_count(self):
         status, raw = request(body(), path="/v1/thinking/responses")
@@ -363,7 +363,7 @@ class TestBridge(LocalBridge):
         self.assertIn("Bonjour", second_request)
         self.assertNotIn("Je consulte le dossier", second_request)
         self.assertNotIn(CALL, self.mock.received[1][2]["messages"][0]["content"])
-        self.assertEqual(self.mock.received[1][2]["max_tokens"], 4096 - 4)
+        self.assertEqual(self.mock.received[1][2]["max_tokens"], 8192 - 4)
 
     def test_colon_requires_confirmation_after_long_history_with_reserved_markers(self):
         intro = "Je lis le fichier :"
@@ -621,6 +621,20 @@ class TestBridge(LocalBridge):
                 result = events[-1]["response"]
                 self.assertEqual(result["usage"]["output_tokens"], total)
                 self.assertEqual([o["input"] for o in result["output"]], ["first chunk"])
+
+    def test_first_of_several_shell_calls_runs_even_when_a_later_one_is_cut(self):
+        shell = {"type": "function", "name": "exec_command", "parameters": {
+            "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
+        first = "<tool_call>\npwd\n</tool_call>"
+        for reply, reason, status in [(first + "\n<tool_call>\nls", "length", 200),
+                                      (first, "length", 502), (first[:-1], "length", 502)]:
+            with self.subTest(reply=reply):
+                self.mock.reply, self.mock.finish = reply, reason
+                code, raw = request(body(tools=[shell]))
+                self.assertEqual(code, status, raw[:200])
+                if status == 200:
+                    [call] = json.loads(raw)["output"]
+                    self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
 
     def test_second_truncation_stops_without_a_partial_call(self):
         self.mock.replies = [CALL[:30], CALL[:20]]
