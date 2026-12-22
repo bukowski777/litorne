@@ -2,7 +2,7 @@
   <img src="assets/litorne.png" width="136" height="136" alt="Litorne, a fieldfare with a chevron on its wing and three connected breast spots">
 </p>
 
-<h1 align="center">Litorne v0.3.0</h1>
+<h1 align="center">Litorne v0.4.0</h1>
 
 <p align="center"><strong>Run 4-bit Gemma 4 26B-A4B Instruct locally in Codex CLI on Apple Silicon.</strong></p>
 
@@ -26,6 +26,10 @@
 
 ## Codex performance on Apple M5
 
+**v0.4.0 with optional MCP.** On a 32 GB M5, the [warm code benchmark](docs/benchmark.md#optional-mcp-on-a-32-gb-m5) reached 78.15 tokens/s without MCP, 63.78 with eight tools and 65.25 with nine tools across two servers. [Choose which tools to enable](#use-mcp-tools) for each session.
+
+### Earlier v0.3.0 results
+
 **Nine more tasks solved out of 24 with the same engine.** The [24 GB M5 Pro tests](docs/benchmark.md#v030-task-success) check the files Codex produces after tasks such as fixing a rounding bug, adding tests or editing an SVG.
 
 | One pass per build | Before (`fb62154`) | v0.3.0 before review fixes |
@@ -39,7 +43,7 @@
 
 ## Quick start
 
-To try this experimental setup, install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you already extracted the v0.3.0 sources, run just the last command inside the extracted folder.
+To try this experimental setup, install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you already extracted the v0.4.0 sources, run just the last command inside the extracted folder.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -74,7 +78,7 @@ If you already built the [M5 profile](optimizations/README.md) for v0.2.0, you c
 
 ## Enable Thinking on demand
 
-To use Thinking with Litorne v0.3.0, build the [M5 profile with the Thinking patch](optimizations/README.md), then [link the new server](docs/setup.md#link-your-installation).
+To use Thinking with Litorne v0.4.0, build the [M5 profile with the Thinking patch](optimizations/README.md), then [link the new server](docs/setup.md#link-your-installation).
 
 From the Litorne checkout, add `--thinking` for an interactive session or a single question.
 

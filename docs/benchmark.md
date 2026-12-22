@@ -31,6 +31,19 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## Optional MCP on a 32 GB M5
+
+On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the existing 4-bit Gemma and DFlash engine on macOS 27.3. A local timer captured Codex events through stdout closure, using the benchmark workload and success checks. Each row has its own arithmetic warm-up and three fresh read-only clients. The three candidate rows shared a running engine.
+
+| Configuration | Three turns (tokens/s) | Median | Median input / cached tokens |
+| --- | --- | ---: | ---: |
+| v0.3.0 without MCP | 75.56, 78.91, 77.34 | 77.34 | 3,992 / 3,758 |
+| v0.4.0 candidate without MCP | 78.83, 77.02, 78.15 | 78.15 | 4,048 / 3,812 |
+| One server, eight tools | 60.05, 63.78, 68.05 | 63.78 | 16,663 / 16,427 |
+| Two servers, nine tools | 64.61, 73.55, 65.25 | 65.25 | 16,760 / 16,526 |
+
+The MCP tools were available but the task only called the shell. The larger catalog increased the context even with a warm cache. Client startup through the turn-start event took a median 0.25 s without MCP and 0.81 s with both servers. Output length and background load varied. Three samples cannot establish a speedup from adding a second server. The candidate measurements preceded final fixes to numeric equality in schema checks and rejection of disabled tools.
+
 ## v0.3.0: task success
 
 [`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
