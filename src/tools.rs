@@ -228,6 +228,15 @@ impl Tools {
             })
     }
 
+    // Gemma falls back to JSON after a refusal unless the retry names the raw format.
+    pub fn retry_format(&self) -> &'static str {
+        if self.shell().is_some() {
+            " Write a shell command as raw text, without JSON."
+        } else {
+            ""
+        }
+    }
+
     pub fn declared(&self) -> bool {
         !self.specs.is_empty()
     }
@@ -304,7 +313,7 @@ impl Tools {
     pub fn parse(&self, raw: &str) -> Result<Call, CallError> {
         use CallError::Malformed;
         const INCOMPLETE: CallError =
-            Malformed("Incomplete tool call. Close the JSON and the </tool_call> tag.");
+            Malformed("Incomplete tool call. Close it with </tool_call>.");
         const MULTIPLE: CallError = Malformed("Multiple tool calls. Choose just one next action.");
         if let Some((name, key)) = self.shell()
             && let Some(body) = raw.trim().strip_prefix(OPEN)

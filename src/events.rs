@@ -280,6 +280,10 @@ impl Events {
         }
     }
 
+    pub fn retry_format(&self) -> &'static str {
+        self.tools.retry_format()
+    }
+
     pub fn verifier(&self) -> Self {
         Self::new(self.tools.clone(), None)
     }

@@ -29,6 +29,23 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## Unreleased: task success
+
+[`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
+
+On 22 December 2026 we ran it on a 24 GB M5 Pro with Codex CLI 0.179.0 and the unchanged M5 engine. Ten more tasks, never used to choose a setting, served as a control.
+
+| Per pass | `fb62154` | This version |
+| --- | ---: | ---: |
+| Tasks passed, of 24 | 10 | **19** |
+| Control tasks passed, of 10 | 1 | **6** |
+| Invalid calls, 24 tasks | 22 | **2** |
+| Elapsed time, 24 tasks | 815 s | **336 s** |
+
+Each column is a single pass. The previous build, which differs only in its retry wording and idle limit, passed 16 and 18 tasks, then 7 and 7 control tasks. A checker error had rejected one correct script in the first of those passes and is now fixed. Expect a difference of one or two tasks between passes. The gain comes from fewer rejected calls and loops, not from faster generation.
+
+Thinking capped at 512 tokens passed 19 tasks on that previous build, took 634 s, and the engine rejected three replies with a malformed thinking channel. It stays off by default. A cold prompt of 32,760 tokens took 44.5 s to ingest.
+
 ## v0.2.1 experimental
 
 The v0.2.1 launcher keeps the path in Codex's system message stable for successive connections to one bridge in the same project and permission mode. Each client starts with an empty directory. Fieldfare still checks the exact token prefix and its retained context. A different project, a change to the conversation or a long response can reduce reuse.

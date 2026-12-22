@@ -91,7 +91,7 @@ From the Litorne checkout, add `--thinking` for an interactive session or a sing
 ./launch.py --backend ./examples/fieldfare --thinking-budget 512
 ```
 
-`--thinking-budget` enables Thinking and limits it to `512`, `1024` or `2048` tokens. With tools enabled, Litorne sets aside 512 of the default 4,096 output tokens for a possible retry. If Gemma uses the entire thinking cap, the first pass has 3,072, 2,560 or 1,536 tokens respectively for text or a tool call. Without tools the first pass has all 4,096 tokens, including Thinking.
+`--thinking-budget` enables Thinking and limits it to `512`, `1024` or `2048` tokens. With tools enabled, Litorne sets aside 512 of the default 8,192 output tokens for a possible retry. If Gemma uses the entire thinking cap, the first pass has 7,168, 6,656 or 5,632 tokens respectively for text or a tool call. Without tools the first pass has all 8,192 tokens, including Thinking.
 
 Tool confirmations and retries share the request budget. Each new Codex request, including a follow-up after a tool result, starts a new budget. If a write is truncated, Litorne asks Gemma to split it across calls. Capped Thinking requires an engine rebuilt with the experimental [budget patch](optimizations/fieldfare/thinking-budget.patch).
 
