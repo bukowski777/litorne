@@ -398,19 +398,19 @@ fn capped_thinking_requires_room_for_the_answer() {
 }
 
 #[test]
-fn capped_shell_guard_tracks_results_and_resets_at_a_user_turn() {
+fn shell_guard_tracks_results_and_resets_at_a_user_turn() {
     let mut r = base();
     r["tools"] = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
     r["input"] = json!([
         {"role":"user","content":"read"},
         {"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat a\"}","call_id":"c1"},
-        {"type":"function_call_output","call_id":"c1","output":"ok"},
+        {"type":"function_call_output","call_id":"c1","output":"Chunk ID: a1b2c3\nWall time: 0.0100 seconds\nOutput:\nok"},
         {"type":"function_call","name":"exec_command","arguments":"{ \"cmd\": \"cat a\" }","call_id":"c2"},
-        {"type":"function_call_output","call_id":"c2","output":"ok"}
+        {"type":"function_call_output","call_id":"c2","output":"Chunk ID: d4e5f6\nWall time: 0.0200 seconds\nOutput:\nok"}
     ]);
     let same = r#"<tool_call>{"name":"exec_command","arguments":{"cmd":"cat a"}}</tool_call>"#;
     let different = same.replace("cat a", "cat b");
-    assert!(translate(&r, None).unwrap().tools.parse(same).is_ok());
+    assert!(translate(&r, None).unwrap().tools.parse(same).is_err());
     let plan = translate(&r, Some(512)).unwrap();
     assert!(plan.tools.parse(same).is_err());
     assert!(plan.tools.parse(&different).is_ok());
@@ -468,4 +468,40 @@ fn shell_guard_recognizes_aliases_without_disabling_polling() {
             .parse(&command.replace("shell_command", "write_stdin"))
             .is_ok()
     );
+}
+
+#[test]
+fn history_keeps_the_instructed_field_order_and_survives_compaction() {
+    let mut r = base();
+    r["tools"] = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
+    r["input"] = json!([
+        {"role":"user","content":"read"},
+        {"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat a\"}","call_id":"c1"},
+        {"type":"function_call_output","call_id":"c1","output":"ok"}
+    ]);
+    let expected = r#"<tool_call>{"name":"exec_command","arguments":{"cmd":"cat a"}}</tool_call>"#;
+    let plan = translate(&r, None).unwrap();
+    assert_eq!(plan.body["messages"][2]["content"], expected);
+    r["tools"] = json!([]);
+    let plan = translate(&r, None).unwrap();
+    assert!(!plan.tools.active());
+    assert_eq!(plan.body["messages"][1]["content"], expected);
+}
+
+#[test]
+fn raw_line_breaks_in_arguments_are_escaped_before_every_check() {
+    let mut r = base();
+    r["tools"] = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
+    let tools = translate(&r, None).unwrap().tools;
+    let raw = "<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"cat <<EOF\n\ta \\\"b\\\"\\n\nEOF\"}}\n</tool_call>";
+    let Ok(call) = tools.parse(raw) else {
+        panic!("rejected")
+    };
+    let args: Value = serde_json::from_str(&call.data).unwrap();
+    assert_eq!(args["cmd"], "cat <<EOF\n\ta \"b\"\n\nEOF");
+    let denied = raw.replace(
+        "\"arguments\":{",
+        "\"arguments\":{\"sandbox_permissions\":\"require\n_escalated\",",
+    );
+    assert!(tools.parse(&denied).is_err());
 }

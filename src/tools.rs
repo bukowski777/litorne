@@ -39,6 +39,15 @@ pub struct Call {
 }
 
 impl Call {
+    // A call already executed, replayed as plain text only.
+    pub fn past(name: &str, custom: bool) -> Self {
+        Self {
+            name: name.to_owned(),
+            data: String::new(),
+            custom,
+        }
+    }
+
     // Compare aliases without changing the validated payload sent to Codex.
     pub fn shell_key(&self) -> Option<Value> {
         if self.custom
@@ -59,6 +68,29 @@ impl Call {
         }
         Some(args)
     }
+}
+
+// Gemma writes real line breaks inside JSON strings. Their meaning is unambiguous,
+// and the repaired text still goes through every check.
+fn escape_controls(raw: &str) -> String {
+    let mut fixed = String::with_capacity(raw.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in raw.chars() {
+        if quoted && c < ' ' {
+            fixed.push_str(&format!("\\u{:04x}", c as u32));
+            escaped = false;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = quoted;
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+        fixed.push(c);
+    }
+    fixed
 }
 
 fn name_ok(name: &str) -> bool {
@@ -132,6 +164,10 @@ impl Tools {
         !self.enabled.is_empty()
     }
 
+    pub fn declared(&self) -> bool {
+        !self.specs.is_empty()
+    }
+
     pub fn enabled_names(&self) -> String {
         self.enabled
             .iter()
@@ -201,6 +237,7 @@ impl Tools {
         use CallError::{Blocked, Malformed};
         const INCOMPLETE: CallError =
             Malformed("Incomplete tool call. Close the JSON and the </tool_call> tag.");
+        let raw = escape_controls(raw);
         let mut rest = raw.trim();
         let mut multiple = false;
         loop {

@@ -1,4 +1,4 @@
-use crate::tools::{Check, Tools};
+use crate::tools::{Call, Check, Tools};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +43,16 @@ fn push(messages: &mut Vec<Value>, role: &str, content: &str) {
     }
 }
 
-fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
+// Codex heads each shell result with a random chunk ID and its duration.
+fn stable(output: &str) -> String {
+    output
+        .lines()
+        .filter(|line| !line.starts_with("Chunk ID: ") && !line.starts_with("Wall time: "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
     if let Some(instructions) = req["instructions"].as_str().filter(|s| !s.is_empty()) {
@@ -92,15 +101,26 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
                         )
                         .map_err(|_| "Invalid argument JSON")?;
                     }
-                    let checked = tools.check_call(&call)?;
+                    // Codex summarizes a long session without declaring any tool.
+                    let checked = if tools.declared() {
+                        tools.check_call(&call)?
+                    } else {
+                        Call::past(name, custom)
+                    };
                     if !pending.is_empty() {
                         previous_shell = None;
                     }
                     pending.insert(id, checked);
+                    // Same field order as the instructions. Gemma imitates its history,
+                    // and serde_json would sort "arguments" before "name".
+                    let field = if custom { "input" } else { "arguments" };
                     push(
                         &mut messages,
                         "assistant",
-                        &format!("<tool_call>{call}</tool_call>"),
+                        &format!(
+                            "<tool_call>{{\"name\":{},\"{field}\":{}}}</tool_call>",
+                            call["name"], call[field]
+                        ),
                     );
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
@@ -109,15 +129,15 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
-                    let result = json!({"name":call.name, "output":text(&item["output"])?});
+                    let output = text(&item["output"])?;
+                    let result = json!({"name":call.name, "output":output});
                     // Track only serial shell results in this user turn. Polling a
                     // running terminal and commands with changed output stay available.
                     tools.repeated_shell = None;
-                    previous_shell = if capped
-                        && pending.is_empty()
+                    previous_shell = if pending.is_empty()
                         && let Some(key) = call.shell_key()
                     {
-                        let current = (key, &item["output"]);
+                        let current = (key, stable(&output));
                         if previous_shell.as_ref() == Some(&current) {
                             tools.repeated_shell = Some(current.0.clone());
                         }
@@ -204,7 +224,7 @@ pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
         return Err("max_output_tokens must leave space after the thinking budget");
     }
     let mut tools = Tools::from_request(req)?;
-    let messages = history(req, &mut tools, budget.is_some())?;
+    let messages = history(req, &mut tools)?;
     let body = json!({"model":MODEL, "messages":messages, "max_tokens":limit, "temperature":0,
                       "seed":42, "stream":true, "stream_options":{"include_usage":true}});
     Ok(Plan {
