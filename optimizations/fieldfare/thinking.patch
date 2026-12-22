@@ -1,0 +1,251 @@
+diff --git a/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift b/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift
+index 1e6f043..bc3704d 100644
+--- a/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift
++++ b/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift
+@@ -258,3 +258,3 @@ public struct GFTokenizer: Sendable {
+     /// Text-only, no-tool rendering of the pinned IT checkpoint's bundled
+-    /// `chat_template.jinja`, with thinking disabled. Keeping this narrow makes
++    /// `chat_template.jinja`, with thinking off by default. Keeping this narrow makes
+     /// unsupported tool/media behavior explicit instead of approximating it.
+@@ -267,4 +267,8 @@ public struct GFTokenizer: Sendable {
+
+-    public func applyChatTemplate(_ messages: [Message]) throws -> String {
++    public func applyChatTemplate(_ messages: [Message], thinking: Bool = false) throws -> String {
+         var s = Self.bosMark
++        // Litorne: follow Gemma's pinned template, even without system instructions.
++        if thinking && messages.first?.role != .system {
++            s += "<|turn>system\n<|think|>\n<turn|>\n"
++        }
+         for (index, message) in messages.enumerated() {
+@@ -278,9 +282,10 @@ public struct GFTokenizer: Sendable {
+             let role = message.role == .assistant ? "model" : message.role.rawValue
+-            // A past model turn keeps the empty thought block it was generated
++            // In normal mode, a past model turn keeps the empty thought block it was generated
+             // after, so the history is token for token what the model saw and
+             // a server can keep that turn's KV for the next request.
+-            let thought = message.role == .assistant ? Self.emptyThought : ""
++            let thought = thinking ? (message.role == .system ? "<|think|>\n" : "")
++                : (message.role == .assistant ? Self.emptyThought : "")
+             s += Self.turnOpen + role + "\n" + thought + content + Self.turnClose + "\n"
+         }
+-        s += Self.turnOpen + "model\n" + Self.emptyThought
++        s += Self.turnOpen + "model\n" + (thinking ? "" : Self.emptyThought)
+         return s
+diff --git a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+index 5e75c0c..99d38d8 100644
+--- a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+@@ -7,2 +7,3 @@ public enum PromptSource: Sendable, Equatable {
+     case chat([GFTokenizer.Message])
++    case thinkingChat([GFTokenizer.Message]) // Litorne: native Gemma Thinking.
+     /// Raw completion text; `<bos>` is prepended, as the CLI's `--prompt`.
+@@ -16,3 +17,6 @@ public struct PreparedPrompt: Sendable, Equatable {
+
+-    public init(tokenIDs: [Int32]) {
++    public let thinking: Bool
++
++    public init(tokenIDs: [Int32], thinking: Bool = false) {
++        self.thinking = thinking
+         self.tokenIDs = tokenIDs
+@@ -93,2 +97,3 @@ public struct CompletionOutcome: Sendable, Equatable {
+     public var cachedTokens = 0
++    public var reasoningTokens: Int?
+
+@@ -218,7 +223,9 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+         let ids: [Int32]
++        let thinking: Bool
++        if case .thinkingChat = prompt { thinking = true } else { thinking = false }
+         switch prompt {
+-        case .chat(let messages):
++        case .chat(let messages), .thinkingChat(let messages):
+             let rendered: String
+             do {
+-                rendered = try tokenizer.applyChatTemplate(messages)
++                rendered = try tokenizer.applyChatTemplate(messages, thinking: thinking)
+             } catch {
+@@ -242,3 +249,3 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+         }
+-        return PreparedPrompt(tokenIDs: ids)
++        return PreparedPrompt(tokenIDs: ids, thinking: thinking)
+     }
+@@ -264,3 +271,25 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+         onStart()
++        // Filter token IDs before any text reaches SSE, logs or the tool parser.
++        // Marker deltas may contain a byte-fallback remainder from the old channel.
++        var channel: ThinkingChannel = prompt.thinking ? .waiting : .answer
++        var hidden = 0
+         let completion = try await engine.complete(promptIDs: prompt.tokenIDs, config: config) { progress in
++            if prompt.thinking {
++                switch progress {
++                case .prefill: return
++                case .token(_, let id, _):
++                    if id == tokenizer.channelStartID {
++                        channel = channel == .waiting ? .thought : .invalid
++                    } else if id == tokenizer.channelEndID {
++                        channel = channel == .thought ? .answer : .invalid
++                        hidden += 1
++                        return
++                    } else if channel == .waiting {
++                        channel = .invalid
++                    }
++                    if channel != .answer { hidden += 1; return }
++                case .tail where channel != .answer: return
++                case .tail: break
++                }
++            }
+             switch progress {
+@@ -272,2 +301,5 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+         let result = completion.result
++        if channel == .invalid || (channel != .answer && result.reason != .maxTokens) {
++            throw APIError(status: 500, code: "invalid_channel", message: "Invalid Gemma thinking channel")
++        }
+         var outcome = CompletionOutcome(
+@@ -279,2 +311,3 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+             decodePath: completion.decodePath)
++        if prompt.thinking { outcome.reasoningTokens = hidden }
+         outcome.cachedTokens = result.reusedPrefixTokens
+@@ -283 +316,3 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+ }
++
++private enum ThinkingChannel { case waiting, thought, answer, invalid }
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
+index 8b8c013..31c2be3 100644
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
+@@ -40,2 +40,3 @@ struct UsageJSON: Encodable, Equatable {
+ struct TimingsJSON: Encodable {
++    let reasoningN: Int? // Litorne: includes the hidden channel markers.
+     let cacheN: Int
+@@ -49,2 +50,3 @@ struct TimingsJSON: Encodable {
+     init(_ outcome: CompletionOutcome) {
++        reasoningN = outcome.reasoningTokens
+         cacheN = outcome.cachedTokens
+@@ -59,2 +61,3 @@ struct TimingsJSON: Encodable {
+     enum CodingKeys: String, CodingKey {
++        case reasoningN = "reasoning_n"
+         case cacheN = "cache_n"
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+index 07302dc..abf61a7 100644
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+@@ -48,2 +48,3 @@ public struct OpenAIService: Sendable {
+         case chatCompletions
++        case thinkingChat // Litorne: explicit opt-in, rejected by older servers.
+         case completions
+@@ -60,2 +61,3 @@ public struct OpenAIService: Sendable {
+         case "/v1/models": return .models
++        case "/v1/chat/completions/thinking": return .thinkingChat
+         case "/v1/chat/completions": return .chatCompletions
+@@ -74,3 +76,3 @@ public struct OpenAIService: Sendable {
+         case .health, .models, .model: return ["GET", "HEAD", "OPTIONS"]
+-        case .chatCompletions, .completions: return ["POST", "OPTIONS"]
++        case .chatCompletions, .thinkingChat, .completions: return ["POST", "OPTIONS"]
+         case .notFound: return []
+@@ -175,4 +177,4 @@ public struct OpenAIService: Sendable {
+             return await send(json(modelObject()))
+-        case .chatCompletions, .completions:
+-            let chat = route == .chatCompletions
++        case .chatCompletions, .thinkingChat, .completions:
++            let chat = route != .completions
+             let parsed: CompletionRequest
+@@ -183,3 +185,11 @@ public struct OpenAIService: Sendable {
+                     : try OpenAIRequestDecoder.completion(request.body, defaults: configuration.defaults)
+-                prompt = try backend.prepare(parsed.prompt)
++                if route == .thinkingChat, case .chat(let messages) = parsed.prompt {
++                    // A stop matcher can buffer private text across a channel boundary.
++                    guard parsed.parameters.stop.isEmpty else {
++                        throw APIError.badRequest("Thinking does not support stop strings", param: "stop")
++                    }
++                    prompt = try backend.prepare(.thinkingChat(messages))
++                } else {
++                    prompt = try backend.prepare(parsed.prompt)
++                }
+             } catch let error as APIError {
+diff --git a/Tests/ANEFieldfareServerTests/PromptParityTests.swift b/Tests/ANEFieldfareServerTests/PromptParityTests.swift
+index 67810e7..5098baa 100644
+--- a/Tests/ANEFieldfareServerTests/PromptParityTests.swift
++++ b/Tests/ANEFieldfareServerTests/PromptParityTests.swift
+@@ -68 +68,22 @@ private final class IdleEngine: CompletionEngine {
+ }
++
++extension PromptParityTests {
++    @Test func litorneThinkingUsesOneSystemMarkerAndNoReplayedThoughts() async throws {
++        let tokenizer = try await GFTokenizer.load()
++        let turns: [GFTokenizer.Message] = [
++            .init(role: .user, content: "Bonjour"),
++            .init(role: .assistant, content: "Salut"),
++            .init(role: .user, content: "Paris ?"),
++        ]
++        for system in ["", "Réponds en français"] {
++            let history = system.isEmpty ? turns : [.init(role: .system, content: system)] + turns
++            let expected = "<bos><|turn>system\n<|think|>\n" + system + "<turn|>\n"
++                + "<|turn>user\nBonjour<turn|>\n<|turn>model\nSalut<turn|>\n"
++                + "<|turn>user\nParis ?<turn|>\n<|turn>model\n"
++            let prompt = try backend(tokenizer).prepare(.thinkingChat(history))
++            #expect(prompt.tokenIDs == tokenizer.encode(expected, addBOS: false))
++            let normal = try backend(tokenizer).prepare(.chat(history))
++            #expect(normal.tokenIDs != prompt.tokenIDs)
++        }
++    }
++}
+diff --git a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+index d148996..b480e19 100644
+--- a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
++++ b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+@@ -249 +249,42 @@ import ANEFieldfareHotpath
+ }
++
++extension ServerIntegrationTests {
++    @Test func litorneThinkingRouteRequiresAuthentication() async throws {
++        let server = try await ScriptedServer.start(apiKey: "test")
++        defer { server.server.stop() }
++        let path = "/v1/chat/completions/thinking"
++        #expect(try await post(server, path, chatBody()).0 == 401)
++    }
++}
++
++extension ServerIntegrationTests {
++    @Test func litorneHidesThinkingBeforeAnyToolOrTextIsStreamed() async throws {
++        let hidden = "<|channel>thought\n<tool_call>private</tool_call><channel|>"
++        let server = try await ScriptedServer.start(reply: hidden + "Paris")
++        defer { server.server.stop() }
++        let path = "/v1/chat/completions/thinking"
++        let (status, _, body) = try await post(server, path, chatBody())
++        #expect(status == 200)
++        let object = try jsonObject(body)
++        let choice = try #require((object["choices"] as? [[String: Any]])?.first)
++        let message = try #require(choice["message"] as? [String: Any])
++        #expect(message["content"] as? String == "Paris")
++        let timings = try #require(object["timings"] as? [String: Any])
++        #expect(timings["reasoning_n"] as? Int == server.tokenizer.encode(hidden, addBOS: false).count)
++        let (_, _, stream) = try await post(server, path, chatBody(#","stream":true,"stream_options":{"include_usage":true}"#))
++        #expect(!stream.contains("private") && !stream.contains("tool_call") && !stream.contains("thought"))
++        #expect(stream.contains("Paris") && stream.contains("reasoning_n"))
++        let (_, _, short) = try await post(server, path, chatBody(#","max_tokens":5"#))
++        #expect(!short.contains("private") && !short.contains("thought") && short.contains("length"))
++        #expect(try await post(server, path, chatBody(#","stop":"Paris""#)).0 == 400)
++    }
++
++    @Test func litorneMalformedChannelNeverBecomesVisible() async throws {
++        for reply in ["private", "<|channel>thought\nprivate", "<|channel><|channel><channel|>private"] {
++            let server = try await ScriptedServer.start(reply: reply)
++            defer { server.server.stop() }
++            let (status, _, body) = try await post(server, "/v1/chat/completions/thinking", chatBody())
++            #expect(status >= 400 && !body.contains("private"))
++        }
++    }
++}
+diff --git a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+index 3c78816..7da24fc 100644
+--- a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
++++ b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+@@ -101,6 +101,7 @@ struct ScriptedServer {
+     static func start(repeats: Bool = false, delay: Duration = .zero, maxWaiting: Int = 4,
+-                      apiKey: String? = nil, maxContext: Int = 4096) async throws -> ScriptedServer {
++                      apiKey: String? = nil, maxContext: Int = 4096,
++                      reply: String = replyText) async throws -> ScriptedServer {
+         let tokenizer = try await GFTokenizer.load()
+         let probe = EngineProbe()
+-        let engine = try ScriptedEngine(tokenizer: tokenizer, reply: tokenizer.encode(replyText, addBOS: false),
++        let engine = try ScriptedEngine(tokenizer: tokenizer, reply: tokenizer.encode(reply, addBOS: false),
+                                         repeats: repeats, delay: delay, probe: probe)

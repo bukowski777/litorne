@@ -5,6 +5,7 @@ mod request;
 mod tests;
 mod tools;
 
+use backend::Thinking;
 use events::Events;
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
@@ -88,7 +89,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     if !valid_key || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return error(S::UNAUTHORIZED, "Missing or invalid local API key");
     }
-    match (req.method().as_str(), req.uri().path()) {
+    let thinking = match (req.method().as_str(), req.uri().path()) {
         ("GET", "/health") => return reply(S::OK, json!({"status":"ok"})),
         ("GET", "/v1/models") => {
             let mut models = reply(
@@ -101,9 +102,13 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
                 .insert("x-litorne-session", local.session.clone());
             return models;
         }
-        ("POST", "/v1/responses") => (),
+        ("POST", "/v1/responses") => Thinking::Off,
+        ("POST", "/v1/thinking/responses") => Thinking::On,
+        ("POST", "/v1/thinking/512/responses") => Thinking::Capped(512),
+        ("POST", "/v1/thinking/1024/responses") => Thinking::Capped(1024),
+        ("POST", "/v1/thinking/2048/responses") => Thinking::Capped(2048),
         _ => return error(S::NOT_FOUND, "Unsupported path or method"),
-    }
+    };
     if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -131,7 +136,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
         return error(S::BAD_REQUEST, "Invalid JSON");
     };
-    let plan = match request::translate(&data) {
+    let plan = match request::translate(&data, thinking.budget()) {
         Ok(plan) => plan,
         Err(msg) => return error(S::BAD_REQUEST, msg),
     };
@@ -143,7 +148,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
         let mut events = Events::new(plan.tools, None);
         return match timeout(
             GENERATION_LIMIT,
-            backend::generate(&local.upstream, plan.body, &mut events),
+            backend::generate(&local.upstream, plan.body, &mut events, thinking),
         )
         .await
         {
@@ -158,7 +163,8 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
         let mut events = Events::new(plan.tools, Some(tx.clone()));
         let result = tokio::select! {
             _ = tx.closed() => return,
-            r = timeout(GENERATION_LIMIT, backend::generate(&local.upstream, plan.body, &mut events)) => r,
+            r = timeout(GENERATION_LIMIT,
+                backend::generate(&local.upstream, plan.body, &mut events, thinking)) => r,
         };
         let message = match result {
             Ok(Ok(_)) => return,

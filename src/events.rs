@@ -12,6 +12,8 @@ const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to t
 struct Counts {
     prompt: u64,
     output: u64,
+    reasoning: u64,
+    forced: Option<bool>,
     cached: u64,
     processed: u64,
 }
@@ -286,6 +288,13 @@ impl Events {
             .as_u64()
             .ok_or("Missing output usage")?;
         let total = prompt.checked_add(output).ok_or("Invalid usage")?;
+        let reasoning = match timings.get("reasoning_n") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|count| *count <= output)
+                .ok_or("Missing or inconsistent Fieldfare thinking timings")?,
+        };
         let reported_processed = match timings.get("prompt_n") {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_u64().ok_or("Invalid cached input timings")?),
@@ -320,6 +329,8 @@ impl Events {
         Ok(Counts {
             prompt,
             output,
+            reasoning,
+            forced: timings["reasoning_forced"].as_bool(),
             cached,
             processed,
         })
@@ -337,11 +348,19 @@ impl Events {
             "completed"
         };
         let first = Self::read_counts(usage, timings)?;
-        let (mut prompt, mut tokens, mut cached, mut processed) =
-            (first.prompt, first.output, first.cached, first.processed);
+        let (mut prompt, mut tokens, mut reasoning, mut cached, mut processed) = (
+            first.prompt,
+            first.output,
+            first.reasoning,
+            first.cached,
+            first.processed,
+        );
         if let Some((_, second)) = &self.verified {
             prompt = prompt.checked_add(second.prompt).ok_or("Invalid usage")?;
             tokens = tokens.checked_add(second.output).ok_or("Invalid usage")?;
+            reasoning = reasoning
+                .checked_add(second.reasoning)
+                .ok_or("Invalid usage")?;
             cached = cached.checked_add(second.cached).ok_or("Invalid usage")?;
             processed = processed
                 .checked_add(second.processed)
@@ -349,7 +368,7 @@ impl Events {
         }
         let total = prompt.checked_add(tokens).ok_or("Invalid usage")?;
         self.response["usage"] = json!({"input_tokens":prompt, "output_tokens":tokens, "total_tokens":total,
-            "input_tokens_details":{"cached_tokens":cached}, "output_tokens_details":{"reasoning_tokens":0}});
+            "input_tokens_details":{"cached_tokens":cached}, "output_tokens_details":{"reasoning_tokens":reasoning}});
         let mut stats = json!({});
         for key in [
             "predicted_n",
@@ -359,16 +378,29 @@ impl Events {
             "prompt_ms",
             "prompt_per_second",
             "cache_n",
+            "reasoning_n",
         ] {
             if timings[key].is_number() {
                 stats[key] = timings[key].clone();
             }
         }
         self.response["timings"] = if self.verified.is_some() {
-            json!({"cache_n":cached,"prompt_n":processed,"predicted_n":tokens,"model_requests":2})
+            json!({"cache_n":cached,"prompt_n":processed,"predicted_n":tokens,
+                "reasoning_n":reasoning,"model_requests":2})
         } else {
             stats
         };
+        if let Some(forced) = first.forced {
+            let retry_forced = self
+                .verified
+                .as_ref()
+                .and_then(|(_, c)| c.forced)
+                .unwrap_or(false);
+            self.response["timings"]["reasoning_forced"] = (forced || retry_forced).into();
+        }
+        if incomplete && reasoning > 0 && self.text.trim().is_empty() {
+            return Err("Thinking used the output budget before producing a visible answer");
+        }
         let item = if self.started {
             self.flush_to(self.text.len()).await?;
             self.end_text(status).await?

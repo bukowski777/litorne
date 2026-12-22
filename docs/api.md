@@ -37,6 +37,18 @@ All routes require `Authorization: Bearer <key>` and the literal host `127.0.0.1
 | GET | `/health` | Bridge liveness |
 | GET | `/v1/models` | The single supported model |
 | POST | `/v1/responses` | A text turn or tool call |
+| POST | `/v1/thinking/responses` | The same request with native Gemma Thinking (development build) |
+| POST | `/v1/thinking/{cap}/responses` | Experimental capped Thinking. Replace `{cap}` with `512`, `1024` or `2048` |
+
+For a warm client, run `./launch.py --connect --thinking` or add a prompt after the flag. Choose the mode per client, leaving `--serve` unchanged. The Thinking route requires the [updated engine](../optimizations/README.md) and bridge. An older engine returns an error. The model ID, access checks and tool permissions stay the same.
+
+Use `./launch.py --connect --thinking-budget 512` for a capped session. The cap includes Gemma's channel markers. Set `max_output_tokens` above the cap so the answer has room to start. An earlier natural close leaves all unused tokens available. The final response reports `timings.reasoning_n` and `timings.reasoning_forced`. A forced close means the engine inserted a channel boundary. It does not guarantee a complete answer.
+
+The bridge shares both limits across an internal tool confirmation. When fewer than four hidden tokens fit, the confirmation runs in normal mode. A subsequent Responses request starts a new budget. The bridge checks the engine counters before completing the response or releasing a tool call. Streaming clients should check the terminal event before using any partial text.
+
+Only capped routes guard against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, the bridge asks for a different action and rejects a third identical call. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
+
+The engine removes the private channel before sending text to the bridge. Only the final answer can request a tool. Hidden tokens, including the channel delimiters, count toward `max_output_tokens` and appear in `usage.output_tokens_details.reasoning_tokens`, including any confirmation pass. If the budget runs out before an answer, the request fails. Do not send Gemma control tokens or private reasoning in the history. Switching modes changes the prompt prefix and can reduce cache reuse.
 
 Starting with v0.2.1, authenticated `GET /v1/models` responses include an optional `X-Litorne-Session` header. This random identifier is constant for one bridge process and grants no access. The launcher uses it to scope the temporary path for sequential `--connect` clients. A new bridge starts a new scope. Standalone launches start a fresh engine and an isolated client as before.
 

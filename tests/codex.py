@@ -12,8 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
 parser.add_argument("--backend", type=Path, required=True)
 parser.add_argument("--workspace-write", action="store_true", help="Verify a copy in a temporary project")
+parser.add_argument("--thinking", action="store_true", help="Require native Thinking token usage")
 args = parser.parse_args()
 flags = ["--workspace-write"] if args.workspace_write else []
+if args.thinking:
+    flags.append("--thinking")
 command = "cat preuve.txt | tee copie.txt" if args.workspace_write else "cat preuve.txt"
 cmd = ["/usr/bin/python3", "-I", ROOT / "launch.py", "--backend", args.backend.resolve(strict=True),
        *flags, "--json", f"Utilise exec_command pour exécuter {command}, puis réponds uniquement par le "
@@ -36,6 +39,8 @@ with tempfile.TemporaryDirectory() as work:
     if (proc.returncode or not ran or items[-1].get("text", "").strip() != proof
             or entries[-1]["type"] != "turn.completed"):
         raise SystemExit("FAIL: missing command, incorrect result or incomplete turn")
+    if args.thinking and entries[-1]["usage"].get("reasoning_output_tokens", 0) <= 0:
+        raise SystemExit("FAIL: no Thinking tokens reported by Codex")
     copy = Path(work) / "copie.txt"
     if args.workspace_write and (copy.is_symlink() or not copy.is_file() or copy.read_text() != proof + "\n"):
         raise SystemExit("FAIL: missing or incorrect workspace copy")

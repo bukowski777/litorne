@@ -1,0 +1,352 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+index 776ada2..cf972fd 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+@@ -23,6 +23,7 @@ public struct RawDecodeResult: Sendable {
+     /// Prompt tokens kept from the producer's cache (`reusingPrefix`); the
+     /// rest of the prompt was prefilled.
+     public let reusedPrefixTokens: Int
++    public var forcedThoughtClosure = false
+ }
+
+ /// Preallocated per-generation buffers (two 512 KiB vocab buffers plus a token
+@@ -204,13 +205,14 @@ public func runRawCompletion(producer: some LogitProducer,
+
+     let decodeStart = Date()
+     var stopMatcher = StreamingStopMatcher(stops: config.stopStrings)
++    var thoughtBudget = ThoughtBudget(limit: config.thoughtLimit, endID: tokenizer.channelEndID)
+     var generated = 0
+     var reason: StopReason = .maxTokens
+
+     while true {
+         try Task.checkCancellation()
+
+-        let tokenID: Int32
++        var tokenID: Int32
+         if generated == 0, let seed = prefillSeed {
+             switch seed {
+             case .greedyToken(let token):
+@@ -225,6 +227,7 @@ public func runRawCompletion(producer: some LogitProducer,
+             tokenID = try sampleOnce(scratch: scratch, context: context,
+                                      history: history, config: config, position: generated)
+         }
++        tokenID = thoughtBudget.take(tokenID)
+         generated += 1
+
+         if tokenizer.stopTokenIDs.contains(tokenID) || config.extraStopTokens.contains(tokenID) {
+@@ -267,7 +270,8 @@ public func runRawCompletion(producer: some LogitProducer,
+                            reason: reason,
+                            kvPosition: position,
+                            kvBackedTokenIDs: history,
+-                           reusedPrefixTokens: reused)
++                           reusedPrefixTokens: reused,
++                           forcedThoughtClosure: thoughtBudget.forced)
+ }
+
+ private func sampleOnce(scratch: RawCompletionScratch, context: MetalContext,
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
+index 38c2ad1..e762062 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
+@@ -3,6 +3,7 @@ import Metal
+
+ /// Generation knobs for one generation.
+ public struct GenerationConfig: Sendable {
++    public var thoughtLimit: Int?
+     public var maxNewTokens: Int = 256
+     public var temperature: Float = 1.0
+     public var topK: Int? = nil            // nil = no truncation
+@@ -35,6 +36,10 @@ public struct GenerationConfig: Sendable {
+             throw GeneratorError.invalidGenerationConfig(
+                 "maxNewTokens must be greater than zero")
+         }
++        if let thoughtLimit, !(1...2048).contains(thoughtLimit) || thoughtLimit >= maxNewTokens {
++            throw GeneratorError.invalidGenerationConfig(
++                "thoughtLimit must be in 1...2048 and below maxNewTokens")
++        }
+         guard temperature.isFinite, temperature >= 0 else {
+             throw GeneratorError.invalidGenerationConfig(
+                 "temperature must be finite and nonnegative")
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/ThoughtBudget.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/ThoughtBudget.swift
+new file mode 100644
+index 0000000..1fae551
+--- /dev/null
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/ThoughtBudget.swift
+@@ -0,0 +1,19 @@
++struct ThoughtBudget {
++    let limit: Int?
++    let endID: Int32
++    var hidden = 0
++    var forced = false
++    var closed = false
++
++    mutating func take(_ id: Int32) -> Int32 {
++        guard let limit, !closed else { return id }
++        hidden += 1
++        if id == endID { closed = true }
++        if !closed && hidden == limit {
++            closed = true
++            forced = true
++            return endID
++        }
++        return id
++    }
++}
+diff --git a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+index 99d38d8..2afb71b 100644
+--- a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+@@ -5,7 +5,7 @@ public import ANEFieldfareHotpath
+ public enum PromptSource: Sendable, Equatable {
+     /// Chat turns, rendered with the Gemma chat template.
+     case chat([GFTokenizer.Message])
+-    case thinkingChat([GFTokenizer.Message]) // Litorne: native Gemma Thinking.
++    case thinkingChat([GFTokenizer.Message], thoughtLimit: Int? = nil) // Litorne: native Gemma Thinking.
+     /// Raw completion text; `<bos>` is prepended, as the CLI's `--prompt`.
+     case text(String)
+     /// Token IDs, used verbatim.
+@@ -16,9 +16,11 @@ public struct PreparedPrompt: Sendable, Equatable {
+     public let tokenIDs: [Int32]
+
+     public let thinking: Bool
++    public let thoughtLimit: Int?
+
+-    public init(tokenIDs: [Int32], thinking: Bool = false) {
++    public init(tokenIDs: [Int32], thinking: Bool = false, thoughtLimit: Int? = nil) {
+         self.thinking = thinking
++        self.thoughtLimit = thoughtLimit
+         self.tokenIDs = tokenIDs
+     }
+ }
+@@ -96,6 +98,7 @@ public struct CompletionOutcome: Sendable, Equatable {
+     /// of prefilling.
+     public var cachedTokens = 0
+     public var reasoningTokens: Int?
++    public var reasoningForced: Bool?
+
+     public init(promptTokens: Int, completionTokens: Int, finishReason: FinishReason,
+                 prefillSeconds: Double, decodeSeconds: Double, decodePath: String) {
+@@ -222,9 +225,16 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+     public func prepare(_ prompt: PromptSource) throws -> PreparedPrompt {
+         let ids: [Int32]
+         let thinking: Bool
+-        if case .thinkingChat = prompt { thinking = true } else { thinking = false }
++        let thoughtLimit: Int?
++        if case .thinkingChat(_, let limit) = prompt {
++            thinking = true
++            thoughtLimit = limit
++        } else {
++            thinking = false
++            thoughtLimit = nil
++        }
+         switch prompt {
+-        case .chat(let messages), .thinkingChat(let messages):
++        case .chat(let messages), .thinkingChat(let messages, _):
+             let rendered: String
+             do {
+                 rendered = try tokenizer.applyChatTemplate(messages, thinking: thinking)
+@@ -247,13 +257,14 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+                            message: "the prompt is \(ids.count) tokens, which reaches this server's "
+                                + "context of \(maxContext) tokens")
+         }
+-        return PreparedPrompt(tokenIDs: ids, thinking: thinking)
++        return PreparedPrompt(tokenIDs: ids, thinking: thinking, thoughtLimit: thoughtLimit)
+     }
+
+     public func complete(_ prompt: PreparedPrompt, parameters: CompletionParameters,
+                          onStart: @Sendable () -> Void,
+                          onText: @Sendable (String) -> Void) async throws -> CompletionOutcome {
+-        let config = parameters.generationConfig(promptTokens: prompt.tokenIDs.count, maxContext: maxContext)
++        var config = parameters.generationConfig(promptTokens: prompt.tokenIDs.count, maxContext: maxContext)
++        config.thoughtLimit = prompt.thoughtLimit
+         do {
+             try config.validate()
+         } catch {
+@@ -281,7 +292,8 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+                     if id == tokenizer.channelStartID {
+                         channel = channel == .waiting ? .thought : .invalid
+                     } else if id == tokenizer.channelEndID {
+-                        channel = channel == .thought ? .answer : .invalid
++                        channel = channel == .thought || (channel == .waiting && prompt.thoughtLimit == 1)
++                            ? .answer : .invalid
+                         hidden += 1
+                         return
+                     } else if channel == .waiting {
+@@ -310,6 +322,7 @@ public final class SerializedBackend<Engine: CompletionEngine>: CompletionBacken
+             decodeSeconds: result.decodeSeconds,
+             decodePath: completion.decodePath)
+         if prompt.thinking { outcome.reasoningTokens = hidden }
++        if prompt.thoughtLimit != nil { outcome.reasoningForced = result.forcedThoughtClosure }
+         outcome.cachedTokens = result.reusedPrefixTokens
+         return outcome
+     }
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
+index 31c2be3..ef8682a 100644
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIResponses.swift
+@@ -39,6 +39,7 @@ struct UsageJSON: Encodable, Equatable {
+ /// fields are ignored by OpenAI clients.
+ struct TimingsJSON: Encodable {
+     let reasoningN: Int? // Litorne: includes the hidden channel markers.
++    let reasoningForced: Bool?
+     let cacheN: Int
+     let promptN: Int
+     let promptMS: Double
+@@ -49,6 +50,7 @@ struct TimingsJSON: Encodable {
+
+     init(_ outcome: CompletionOutcome) {
+         reasoningN = outcome.reasoningTokens
++        reasoningForced = outcome.reasoningForced
+         cacheN = outcome.cachedTokens
+         promptN = outcome.promptTokens - outcome.cachedTokens
+         promptMS = outcome.prefillSeconds * 1000
+@@ -60,6 +62,7 @@ struct TimingsJSON: Encodable {
+
+     enum CodingKeys: String, CodingKey {
+         case reasoningN = "reasoning_n"
++        case reasoningForced = "reasoning_forced"
+         case cacheN = "cache_n"
+         case promptN = "prompt_n"
+         case promptMS = "prompt_ms"
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+index abf61a7..7f8b769 100644
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+@@ -46,7 +46,7 @@ public struct OpenAIService: Sendable {
+         case models
+         case model(String)
+         case chatCompletions
+-        case thinkingChat // Litorne: explicit opt-in, rejected by older servers.
++        case thinkingChat(Int?) // Litorne: optional hidden-token budget.
+         case completions
+         case notFound
+     }
+@@ -59,10 +59,19 @@ public struct OpenAIService: Sendable {
+         switch path {
+         case "/health", "/v1/health": return .health
+         case "/v1/models": return .models
+-        case "/v1/chat/completions/thinking": return .thinkingChat
++        case "/v1/chat/completions/thinking": return .thinkingChat(nil)
+         case "/v1/chat/completions": return .chatCompletions
+         case "/v1/completions": return .completions
+         default:
++            let prefix = "/v1/chat/completions/thinking/"
++            if path.hasPrefix(prefix) {
++                let value = String(path.dropFirst(prefix.count))
++                if value.first != "0", value.allSatisfy({ $0.isASCII && $0.isNumber }),
++                   let limit = Int(value), (1...2048).contains(limit) {
++                    return .thinkingChat(limit)
++                }
++                return .notFound
++            }
+             if path.hasPrefix("/v1/models/") {
+                 let id = String(path.dropFirst("/v1/models/".count))
+                 return .model(id.removingPercentEncoding ?? id)
+@@ -183,12 +192,19 @@ public struct OpenAIService: Sendable {
+                 parsed = chat
+                     ? try OpenAIRequestDecoder.chat(request.body, defaults: configuration.defaults)
+                     : try OpenAIRequestDecoder.completion(request.body, defaults: configuration.defaults)
+-                if route == .thinkingChat, case .chat(let messages) = parsed.prompt {
++                if case .thinkingChat(let thoughtLimit) = route,
++                   case .chat(let messages) = parsed.prompt {
+                     // A stop matcher can buffer private text across a channel boundary.
+                     guard parsed.parameters.stop.isEmpty else {
+                         throw APIError.badRequest("Thinking does not support stop strings", param: "stop")
+                     }
+-                    prompt = try backend.prepare(.thinkingChat(messages))
++                    if let thoughtLimit {
++                        guard let maxTokens = parsed.parameters.maxTokens, maxTokens > thoughtLimit else {
++                            throw APIError.badRequest(
++                                "max_tokens must exceed the thinking budget", param: "max_tokens")
++                        }
++                    }
++                    prompt = try backend.prepare(.thinkingChat(messages, thoughtLimit: thoughtLimit))
+                 } else {
+                     prompt = try backend.prepare(parsed.prompt)
+                 }
+diff --git a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+index b480e19..5d11b9b 100644
+--- a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
++++ b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+@@ -257,6 +257,63 @@ extension ServerIntegrationTests {
+     }
+ }
+
++extension ServerIntegrationTests {
++    @Test func litorneCappedThinkingValidatesItsRouteAndBudget() async throws {
++        let server = try await ScriptedServer.start(apiKey: "test")
++        defer { server.server.stop() }
++        let body = chatBody(#","max_tokens":513"#)
++        #expect(try await post(server, "/v1/chat/completions/thinking/512", body).0 == 401)
++        for suffix in ["0", "2049", "01", "+1", "abc", "512/more"] {
++            #expect(try await post(server, "/v1/chat/completions/thinking/\(suffix)", body).0 == 404)
++        }
++        let authorized = try await ScriptedServer.start()
++        defer { authorized.server.stop() }
++        #expect(try await post(authorized, "/v1/chat/completions/thinking/512",
++                               chatBody(#","max_tokens":512"#)).0 == 400)
++        #expect(try await post(authorized, "/v1/chat/completions/thinking/512",
++                               chatBody(#","max_tokens":513,"stop":"Paris""#)).0 == 400)
++    }
++
++    @Test func litorneCappedThinkingForcesTheChannelAndReportsIt() async throws {
++        let tokenizer = try await GFTokenizer.load()
++        let paris = tokenizer.encode("Paris", addBOS: false)
++        let start = tokenizer.channelStartID
++        for cap in [1, 8] {
++            let reply = [start] + Array(repeating: tokenizer.encode("x", addBOS: false)[0],
++                                        count: max(0, cap - 1)) + paris
++            let server = try await ScriptedServer.start(replyTokens: reply)
++            defer { server.server.stop() }
++            let (status, _, body) = try await post(
++                server, "/v1/chat/completions/thinking/\(cap)",
++                chatBody(#","max_tokens":64"#))
++            #expect(status == 200)
++            let object = try jsonObject(body)
++            let choice = try #require((object["choices"] as? [[String: Any]])?.first)
++            let message = try #require(choice["message"] as? [String: Any])
++            #expect(message["content"] as? String == "Paris")
++            let timings = try #require(object["timings"] as? [String: Any])
++            #expect(timings["reasoning_n"] as? Int == cap)
++            #expect(timings["reasoning_forced"] as? Bool == true)
++        }
++    }
++
++    @Test func litorneCappedThinkingPrefersANaturalClosure() async throws {
++        let hidden = "<|channel>thought\nprivate<channel|>"
++        let tokenizer = try await GFTokenizer.load()
++        let hiddenCount = tokenizer.encode(hidden, addBOS: false).count
++        let server = try await ScriptedServer.start(reply: hidden + "Paris")
++        defer { server.server.stop() }
++        let (status, _, body) = try await post(
++            server, "/v1/chat/completions/thinking/\(hiddenCount + 8)",
++            chatBody(#","max_tokens":64"#))
++        #expect(status == 200)
++        let object = try jsonObject(body)
++        let timings = try #require(object["timings"] as? [String: Any])
++        #expect(timings["reasoning_n"] as? Int == hiddenCount)
++        #expect(timings["reasoning_forced"] as? Bool == false)
++    }
++}
++
+ extension ServerIntegrationTests {
+     @Test func litorneHidesThinkingBeforeAnyToolOrTextIsStreamed() async throws {
+         let hidden = "<|channel>thought\n<tool_call>private</tool_call><channel|>"
+diff --git a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+index 7da24fc..5b9ea5a 100644
+--- a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
++++ b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+@@ -100,10 +100,11 @@ struct ScriptedServer {
+
+     static func start(repeats: Bool = false, delay: Duration = .zero, maxWaiting: Int = 4,
+                       apiKey: String? = nil, maxContext: Int = 4096,
+-                      reply: String = replyText) async throws -> ScriptedServer {
++                      reply: String = replyText, replyTokens: [Int32]? = nil) async throws -> ScriptedServer {
+         let tokenizer = try await GFTokenizer.load()
+         let probe = EngineProbe()
+-        let engine = try ScriptedEngine(tokenizer: tokenizer, reply: tokenizer.encode(reply, addBOS: false),
++        let engine = try ScriptedEngine(tokenizer: tokenizer,
++                                        reply: replyTokens ?? tokenizer.encode(reply, addBOS: false),
+                                         repeats: repeats, delay: delay, probe: probe)
+         let backend = SerializedBackend(engine: engine, tokenizer: tokenizer, maxContext: maxContext,
+                                         maxWaiting: maxWaiting)

@@ -42,7 +42,8 @@ def checkout(source, output):
     git("checkout", "-q", "--detach", REVISION)
     verify((output / "Package.resolved").read_bytes(), LOCK, "Package.resolved")
     git("apply", "--whitespace=error-all", PATCHES / "dflash.patch", PATCHES / "prefill.patch",
-        PATCHES / "expert-selection.patch")
+        PATCHES / "expert-selection.patch", PATCHES / "thinking.patch",
+        PATCHES / "thinking-budget.patch")
 
 
 def sentences(data):

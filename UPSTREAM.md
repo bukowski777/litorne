@@ -1,6 +1,6 @@
 # Credits and provenance
 
-[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. This repository includes three optional Swift patches and a reproducible build recipe. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
+[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. This repository includes five optional Swift patches and a reproducible build recipe. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
 
 ## Reference environment
 
@@ -16,9 +16,15 @@
 
 ## Optional engine changes
 
-The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch), [partial expert selection](optimizations/fieldfare/expert-selection.patch) and [chunked prefill](optimizations/fieldfare/prefill.patch) to the pinned ANE Fieldfare revision. The patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
+The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch), [partial expert selection](optimizations/fieldfare/expert-selection.patch), [chunked prefill](optimizations/fieldfare/prefill.patch), [optional Gemma Thinking](optimizations/fieldfare/thinking.patch) and [its budget](optimizations/fieldfare/thinking-budget.patch) to the pinned ANE Fieldfare revision. The patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
 
 The generator tokenizes the training sentences in UD French-GSD, ranks the IDs by frequency and merges them into the Fieldfare vocabulary. The derived ranking is under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Keep the source credit, license link and description of the transformation with any redistributed ranking. See the [benchmark](docs/benchmark.md) for the conditions of the measurements.
+
+## Design references for capped Thinking
+
+The implementation was written for Litorne and Fieldfare. It adds no runtime dependency. The budget design follows the separation between a forced closing marker and room for an answer in [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm/blob/0566fdf778ca83ef14a2f0f7a8d7444da4891163/Libraries/MLXLMCommon/ThinkingBudget.swift#L98-L151). [mlxcel](https://github.com/lablup/mlxcel/blob/2b2fd3f902e974992c9d543c3c8187ff91ba83a1/src/server/thinking_budget.rs#L555-L601) illustrates overriding the sampled token before committing it. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/de66854b32405bd7a174e32a4b7f6782cc960ed9/common/parsers/gemma4.cpp#L313-L355) documents native Gemma tool boundaries. Litorne retains its separate validated text protocol for Codex tools.
+
+The shell guard draws on [ForgeCode's comparison of tool names and arguments](https://github.com/tailcallhq/forgecode/blob/a22b49288856d5b3f3ca57e8532683d54a662c8c/crates/forge_app/src/hooks/doom_loop.rs#L52-L103). Litorne additionally requires identical results and limits the check to consecutive shell calls in the current user turn.
 
 ## Distribution
 

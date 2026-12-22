@@ -48,9 +48,16 @@ class Local(http.server.BaseHTTPRequestHandler):
         for chunk in chunks:
             item = {"choices": [{"delta": {"content": chunk}}]}
             self.wfile.write(("data: " + json.dumps(item, ensure_ascii=False) + "\r\n\r\n").encode())
+        timings = {"predicted_n": usage["completion_tokens"], "predicted_per_second": 80.0}
+        if backend.reasoning is not None:
+            value = (backend.reasoning if isinstance(backend.reasoning, int) else
+                     backend.reasoning[min(generation, len(backend.reasoning) - 1)])
+            timings["reasoning_n"] = value
+        if backend.forced is not None:
+            timings["reasoning_forced"] = (backend.forced[generation]
+                                           if isinstance(backend.forced, list) else backend.forced)
         end = {"choices": [{"delta": {}, "finish_reason": backend.finish}],
-               "usage": usage,
-               "timings": {"predicted_n": usage["completion_tokens"], "predicted_per_second": 80.0}}
+               "usage": usage, "timings": timings}
         self.wfile.write(("data: " + json.dumps(end) + "\n\n").encode())
         if backend.done:
             self.wfile.write(b"data: [DONE]\n\n")
@@ -101,6 +108,8 @@ class LocalBridge(unittest.TestCase):
         self.mock.reply, self.mock.received = "À bientôt !", []
         self.mock.code, self.mock.done, self.mock.finish = 200, True, "stop"
         self.mock.replies, self.mock.chunks, self.mock.usages = None, None, None
+        self.mock.reasoning = None
+        self.mock.forced = None
 
 
 class TestBridge(LocalBridge):
@@ -150,6 +159,130 @@ class TestBridge(LocalBridge):
         self.assertEqual(sent["messages"], [{"role": "user", "content": "Bonjour"}])
         self.assertNotIn("tools", sent)
         self.assertEqual(sent["max_tokens"], 40)
+
+    def test_thinking_route_reports_hidden_tokens_without_changing_visible_output(self):
+        self.mock.reasoning = 3
+
+        status, raw = request(body(), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 200, raw[:200])
+        response = json.loads(raw)
+        self.assertEqual(response["output"][0]["content"][0]["text"], self.mock.reply)
+        self.assertEqual(response["usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+        self.assertEqual(response["timings"]["reasoning_n"], 3)
+        self.assertEqual(self.mock.received[0][0], "/v1/chat/completions/thinking")
+
+    def test_thinking_rejects_inconsistent_hidden_token_count(self):
+        self.mock.reasoning = 5
+
+        status, raw = request(body(), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 502, raw[:200])
+        self.assertIn("timings", json.loads(raw)["error"]["message"])
+
+    def test_budget_routes_keep_visible_tokens_and_validate_the_engine(self):
+        self.mock.reasoning, self.mock.forced = 3, False
+        for cap in (512, 1024, 2048):
+            route = f"/v1/thinking/{cap}/responses"
+            status, raw = request(body(max_output_tokens=cap), path=route)
+            self.assertEqual(status, 400, raw[:200])
+            status, raw = request(body(), path=route)
+            self.assertEqual(status, 200, raw[:200])
+            self.assertIs(json.loads(raw)["timings"]["reasoning_forced"], False)
+            path, auth, sent = self.mock.received[-1]
+            self.assertEqual(path, f"/v1/chat/completions/thinking/{cap}")
+            self.assertTrue(auth)
+            self.assertEqual(sent["max_tokens"], 4096)
+        self.assertEqual(len(self.mock.received), 3)
+        self.assertEqual(request(body(), path="/v1/thinking/513/responses")[0], 404)
+        self.mock.forced = None
+        self.assertEqual(request(body(), path=route)[0], 502)
+        self.mock.forced = True
+        self.assertEqual(request(body(), path=route)[0], 502)
+
+    def test_budget_is_shared_across_independent_tool_confirmation(self):
+        self.mock.replies = [MIXED, CALL]
+        self.mock.reasoning, self.mock.forced = [3, 1], False
+        status, raw = request(body(tools=[TOOL]), path="/v1/thinking/512/responses")
+        self.assertEqual(status, 200, raw[:200])
+        self.assertEqual(json.loads(raw)["timings"]["reasoning_n"], 4)
+        self.assertEqual([r[0] for r in self.mock.received],
+                         ["/v1/chat/completions/thinking/512", "/v1/chat/completions/thinking/509"])
+
+    def test_budget_forced_close_is_visible_in_completed_event(self):
+        self.mock.usages = [{"prompt_tokens": 9, "completion_tokens": 516, "total_tokens": 525}]
+        self.mock.reasoning, self.mock.forced = 512, True
+        status, raw = request(body(stream=True), path="/v1/thinking/512/responses")
+        self.assertEqual(status, 200, raw[:200])
+        data = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: ")]
+        self.assertEqual(data[-1]["type"], "response.completed")
+        self.assertIs(data[-1]["response"]["timings"]["reasoning_forced"], True)
+
+    def test_exhausted_budget_confirms_in_normal_mode_without_more_thinking(self):
+        self.mock.replies = [MIXED, CALL]
+        self.mock.usages = [{"prompt_tokens": 9, "completion_tokens": 514, "total_tokens": 523},
+                            {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8}]
+        self.mock.reasoning, self.mock.forced = [512, 0], [True, False]
+        status, raw = request(body(tools=[TOOL]), path="/v1/thinking/512/responses")
+        self.assertEqual(status, 200, raw[:200])
+        self.assertEqual(self.mock.received[1][0], "/v1/chat/completions")
+        self.assertEqual(json.loads(raw)["timings"]["reasoning_n"], 512)
+        self.mock.received.clear()
+        self.mock.reasoning = [512, 1]
+        status, raw = request(body(tools=[TOOL]), path="/v1/thinking/512/responses")
+        self.assertEqual(status, 502)
+        self.assertNotIn("function_call", raw)
+        self.mock.received.clear()
+        self.mock.reasoning, self.mock.forced = [512, 0], [False, True]
+        status, raw = request(body(tools=[TOOL]), path="/v1/thinking/512/responses")
+        self.assertEqual(status, 502)
+        self.assertNotIn("function_call", raw)
+
+    def test_budget_blocks_third_identical_shell_call_before_streaming_it(self):
+        tool = {"type": "function", "name": "exec_command", "parameters": {"type": "object"}}
+        args = {"cmd": "cat example.py"}
+        history = [{"role": "user", "content": "Read the file."}]
+        for i in ("1", "2"):
+            history.extend([
+                {"type": "function_call", "name": "exec_command", "call_id": i,
+                 "arguments": json.dumps(args)},
+                {"type": "function_call_output", "call_id": i, "output": "same result"},
+            ])
+        self.mock.reply = '<tool_call>{"name":"exec_command","arguments":{"cmd":"cat example.py"}}</tool_call>'
+        self.mock.reasoning, self.mock.forced = 3, False
+        status, raw = request(body(stream=True, tools=[tool], input=history),
+                              path="/v1/thinking/512/responses")
+        self.assertEqual(status, 200)
+        self.assertIn("response.failed", raw)
+        self.assertIn("Repeated shell call blocked", raw)
+        self.assertNotIn("cat example.py", raw)
+        self.assertNotIn("response.function_call_arguments", raw)
+
+    def test_thinking_requires_the_engine_hidden_token_count(self):
+        status, raw = request(body(), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 502, raw[:200])
+        self.assertIn("thinking timings", json.loads(raw)["error"]["message"].lower())
+
+    def test_thinking_explains_when_reasoning_uses_the_entire_output_budget(self):
+        self.mock.reply = ""
+        self.mock.finish = "length"
+        self.mock.reasoning = 4
+
+        status, raw = request(body(max_output_tokens=4), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 502, raw[:200])
+        message = json.loads(raw)["error"]["message"].lower()
+        self.assertIn("thinking", message)
+        self.assertIn("output budget", message)
+
+    def test_missing_thinking_endpoint_explains_that_the_engine_must_be_rebuilt(self):
+        self.mock.code = 404
+
+        status, raw = request(body(), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 502, raw[:200])
+        self.assertIn("rebuild", json.loads(raw)["error"]["message"].lower())
 
     def test_function_and_history(self):
         self.mock.reply = CALL
@@ -201,6 +334,23 @@ class TestBridge(LocalBridge):
         self.assertNotIn("Je consulte le dossier", second_request)
         self.assertNotIn(CALL, self.mock.received[1][2]["messages"][0]["content"])
         self.assertEqual(self.mock.received[1][2]["max_tokens"], 4096 - 4)
+
+    def test_thinking_sums_hidden_tokens_across_tool_confirmation(self):
+        self.mock.replies = [MIXED, CALL]
+        self.mock.usages = [
+            {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+            {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8},
+        ]
+        self.mock.reasoning = [3, 1]
+
+        status, raw = request(body(tools=[TOOL]), path="/v1/thinking/responses")
+
+        self.assertEqual(status, 200, raw[:200])
+        response = json.loads(raw)
+        self.assertEqual(response["usage"]["output_tokens_details"]["reasoning_tokens"], 4)
+        self.assertEqual(response["timings"]["reasoning_n"], 4)
+        self.assertEqual([entry[0] for entry in self.mock.received],
+                         ["/v1/chat/completions/thinking"] * 2)
 
     def test_streamed_mixed_call_has_two_ordered_items_and_never_streams_the_tag(self):
         self.mock.replies = [MIXED, CALL]

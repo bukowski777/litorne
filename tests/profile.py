@@ -99,6 +99,36 @@ class Profile(unittest.TestCase):
         self.assertIn("--workspace-write", server.stderr)
         self.assertIn("--serve", server.stderr)
 
+    def test_thinking_flag_is_explicit_and_client_only(self):
+        def launch_args(*args):
+            return subprocess.run([sys.executable, "-I", ROOT / "launch.py", *args],
+                                  env={}, capture_output=True, text=True, timeout=5)
+
+        self.assertIn("--thinking", launch_args("--help").stdout)
+        server = launch_args("--serve", "--backend", "unused", "--thinking")
+        self.assertEqual(server.returncode, 2)
+        self.assertIn("--thinking", server.stderr)
+        self.assertIn("--serve", server.stderr)
+
+    def test_thinking_selects_the_separate_bridge_route(self):
+        self.assertEqual(launch.provider_base_url(False), "http://127.0.0.1:18087/v1")
+        self.assertEqual(launch.provider_base_url(True), "http://127.0.0.1:18087/v1/thinking")
+        self.assertIn("Thinking", launch.banner(True))
+        self.assertIn("http://127.0.0.1:18087/v1/thinking", launch.banner(True))
+        self.assertNotIn("Thinking", launch.banner(False))
+
+    def test_budget_is_explicit_and_never_server_wide(self):
+        for n in (512, 1024, 2048):
+            self.assertEqual(launch.provider_base_url(True, n), f"http://127.0.0.1:18087/v1/thinking/{n}")
+            self.assertIn(f"Thinking {n}", launch.banner(True, n))
+        for args in [("--serve", "--backend", "unused", "--thinking-budget", "512"),
+                     ("--connect", "--thinking", "--thinking-budget", "512"),
+                     ("--connect", "--thinking-budget", "513")]:
+            p = subprocess.run([sys.executable, "-I", ROOT / "launch.py", *args],
+                               env={}, capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("--thinking-budget", p.stderr.splitlines()[-1])
+
     def test_write_mode_rejects_home_and_filesystem_root(self):
         with tempfile.TemporaryDirectory() as home:
             for directory in (home, "/"):

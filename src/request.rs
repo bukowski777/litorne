@@ -43,7 +43,7 @@ fn push(messages: &mut Vec<Value>, role: &str, content: &str) {
     }
 }
 
-fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
+fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
     if let Some(instructions) = req["instructions"].as_str().filter(|s| !s.is_empty()) {
@@ -51,6 +51,7 @@ fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
     }
     let mut pending = HashMap::new();
     let mut seen = HashSet::new();
+    let mut previous_shell = None;
     let mut started = false;
     if let Some(prompt) = req["input"].as_str().filter(|s| !s.trim().is_empty()) {
         push(&mut messages, "user", prompt);
@@ -63,6 +64,8 @@ fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
                     match item["role"].as_str() {
                         Some("system" | "developer") => system.push(content),
                         Some("user") => {
+                            previous_shell = None;
+                            tools.repeated_shell = None;
                             push(&mut messages, "user", &content);
                             started = true;
                         }
@@ -89,8 +92,11 @@ fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
                         )
                         .map_err(|_| "Invalid argument JSON")?;
                     }
-                    tools.check_call(&call)?;
-                    pending.insert(id, (name, custom));
+                    let checked = tools.check_call(&call)?;
+                    if !pending.is_empty() {
+                        previous_shell = None;
+                    }
+                    pending.insert(id, checked);
                     push(
                         &mut messages,
                         "assistant",
@@ -99,11 +105,26 @@ fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
                     let id = item["call_id"].as_str().ok_or("Missing call_id")?;
-                    let (name, custom) = pending.remove(id).ok_or("Unmatched tool result")?;
-                    if custom != (ty == "custom_tool_call_output") {
+                    let call = pending.remove(id).ok_or("Unmatched tool result")?;
+                    if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
-                    let result = json!({"name":name, "output":text(&item["output"])?});
+                    let result = json!({"name":call.name, "output":text(&item["output"])?});
+                    // Track only serial shell results in this user turn. Polling a
+                    // running terminal and commands with changed output stay available.
+                    tools.repeated_shell = None;
+                    previous_shell = if capped
+                        && pending.is_empty()
+                        && let Some(key) = call.shell_key()
+                    {
+                        let current = (key, &item["output"]);
+                        if previous_shell.as_ref() == Some(&current) {
+                            tools.repeated_shell = Some(current.0.clone());
+                        }
+                        Some(current)
+                    } else {
+                        None
+                    };
                     push(
                         &mut messages,
                         "user",
@@ -162,7 +183,7 @@ fn history(req: &Value, tools: &Tools) -> Check<Vec<Value>> {
     Ok(messages)
 }
 
-pub fn translate(req: &Value) -> Check<Plan> {
+pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
     if req["model"] != MODEL {
         return Err("Model unavailable");
     }
@@ -189,8 +210,11 @@ pub fn translate(req: &Value) -> Check<Plan> {
             .filter(|n| (1..=16384).contains(n))
             .ok_or("Invalid max_output_tokens")?,
     };
-    let tools = Tools::from_request(req)?;
-    let messages = history(req, &tools)?;
+    if budget.is_some_and(|cap| cap >= limit) {
+        return Err("max_output_tokens must leave space after the thinking budget");
+    }
+    let mut tools = Tools::from_request(req)?;
+    let messages = history(req, &mut tools, budget.is_some())?;
     let body = json!({"model":MODEL, "messages":messages, "max_tokens":limit, "temperature":0,
                       "seed":42, "stream":true, "stream_options":{"include_usage":true}});
     Ok(Plan {

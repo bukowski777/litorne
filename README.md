@@ -4,12 +4,13 @@
 
 <h1 align="center">Litorne v0.2.1</h1>
 
-<p align="center"><strong>Run Gemma 4 locally in Codex CLI on Apple Silicon.</strong></p>
+<p align="center"><strong>Run 4-bit Gemma 4 26B-A4B Instruct locally in Codex CLI on Apple Silicon.</strong></p>
 
 <p align="center">
   <a href="https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-source.zip">Download source ZIP</a> ·
   <a href="https://github.com/bukowski777/litorne/releases/tag/v0.2.1">Release notes</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#enable-thinking-on-demand">Thinking</a> ·
   <a href="#project-edits">Project edits</a> ·
   <a href="optimizations/README.md">M5 optimizations</a> ·
   <a href="SECURITY.md">Security</a> ·
@@ -18,11 +19,23 @@
 
 ---
 
-Litorne connects Codex CLI to [Fieldfare](https://github.com/zw5/ane-fieldfare) on your Mac. The Rust bridge translates Responses API requests into Chat Completions, streams replies and validates tool calls. Codex controls which commands run.
+**Gemma generates answers on your Mac.** Codex CLI provides the interface and controls which commands run. Litorne translates Responses API requests into Chat Completions for [ANE Fieldfare](https://github.com/zw5/ane-fieldfare), streams replies and validates tool calls.
+
+## Which model runs on the Mac?
+
+The M5 profile uses [`mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) weights converted to `.gturbo`. This is the instruction-tuned version of Gemma 4. Its [mixture-of-experts architecture](https://arxiv.org/pdf/2607.02770) activates about **3.8 billion of its 26 billion parameters per token**.
+
+The [local server](examples/fieldfare) uses Metal, a 32,768-token window shared by input and output, and temperature zero. In the optimized profile, [DFlash](UPSTREAM.md#reference-environment) proposes up to six tokens per step. Gemma verifies them and decides which to keep.
+
+## How does Gemma compare with frontier models?
+
+On the December 2026 [Epoch Capabilities Index](https://epoch.ai/data-insights/naive-eci-frontier), Gemma 4 26B-A4B scores **141.7 points**, behind GPT-6.2 Astra (170.9) and Claude Fable 5.2 (172.4). This index combines multiple evaluations. It cannot predict how often an agent will solve tasks in your repository.
+
+On LiveCodeBench v6 programming problems, [Google reports 77.1%](https://deepmind.google/models/gemma/gemma-4/) for this model with *Thinking* enabled. [Fieldfare disables it by default](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift#L258-L286). Neither score measures the 4-bit setup used here. To evaluate a fix, review the diff and run the repository’s tests.
 
 ## Codex performance on Apple M5
 
-On a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns**. All 18 file reads across both versions succeeded.
+In normal mode on a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns**. All 18 file reads across both versions succeeded.
 
 | Per-turn metric | v0.2.0 | v0.2.1 |
 | --- | ---: | ---: |
@@ -31,7 +44,7 @@ On a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns
 | Median elapsed time | 42.61 s | **32.36 s** |
 | Median uncached input tokens | 3,244 | **251** |
 
-Each turn starts a Codex client, reads a file and generates Python code and tests. Background load varied during generation. No pair met every load-matching criterion. The measurements do not establish sustained throughput of 50 tok/s.
+Each turn starts a Codex client, reads a file and generates Python code and tests. The [benchmark](tests/benchmark.py#L18-L30) checks the file read and looks for three markers in the reply. It does not execute the generated code. Background load varied and no pair met every load-matching criterion. The measurements do not establish sustained throughput of 50 tok/s.
 
 [Method and detailed results](docs/benchmark.md#v021-experimental) · [M5 measurements in JSON](https://github.com/bukowski777/litorne/releases/download/v0.2.1/litorne-v0.2.1-m5.json) · [Run the benchmark](docs/benchmark.md#run-it)
 
@@ -39,11 +52,11 @@ Each turn starts a Codex client, reads a file and generates Python code and test
 
 Start a [local server with `--serve`](docs/api.md), then use `--connect` from the same project with the same permissions. Each client gets a fresh empty directory at the same path. This keeps the beginning of the prompt stable so Fieldfare can reuse earlier computations. Concurrent clients get separate paths. Standalone launches start their own engine.
 
-The [M5 profile](optimizations/README.md) uses Metal and DFlash with a 32,768-token shortlist and up to six proposed tokens per step. If you already built that engine for v0.2.0, you can keep it.
+If you already built the [M5 profile](optimizations/README.md) for v0.2.0, you can keep it for normal mode. The initial DFlash shortlist of 32,768 candidates is independent of the context window size.
 
 ## Quick start
 
-This experimental setup uses Gemma 4 26B-A4B Instruct in 4 bits, Metal and DFlash. Install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you downloaded the [v0.2.1 ZIP](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), run just the last command inside the extracted folder. For the main branch, run the full block.
+To try this experimental setup, install [Codex CLI, Fieldfare and the model files](docs/setup.md#what-you-need) separately. Use stable Rust with 2024 edition support. If you downloaded the [v0.2.1 ZIP](https://github.com/bukowski777/litorne/releases/tag/v0.2.1), run just the last command inside the extracted folder. For the main branch, run the full block.
 
 ```sh
 git clone --branch main https://github.com/bukowski777/litorne.git
@@ -65,6 +78,22 @@ litorne="$PWD"
 cd /path/to/your/project
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare"
 ```
+
+## Enable Thinking on demand
+
+**Development build only.** The v0.2.1 ZIP and its engine support normal mode. To use Thinking, build the current bridge and the [M5 profile with the Thinking patch](optimizations/README.md), then [link the new server](docs/setup.md#link-your-installation).
+
+From the Litorne checkout, add `--thinking` for an interactive session or a single question.
+
+```sh
+./launch.py --backend ./examples/fieldfare --thinking
+./launch.py --backend ./examples/fieldfare --thinking 'Compare these two algorithms and explain your choice.'
+./launch.py --backend ./examples/fieldfare --thinking-budget 512
+```
+
+`--thinking-budget` enables Thinking and limits it to `512`, `1024` or `2048` tokens. With the default 4,096-token output limit this reserves at least 3,584, 3,072 or 2,048 tokens respectively for the answer or a tool call. Each new Codex request, including a follow-up after a tool result, starts a new budget. This experimental option requires an engine rebuilt with the [budget patch](optimizations/fieldfare/thinking-budget.patch).
+
+With a [running server](docs/api.md), use `./launch.py --connect --thinking`. Restart the client without the flag to return to normal mode. Permissions stay the same. Gemma may take longer to answer. Private reasoning tokens count toward the output budget and stay hidden.
 
 ## Project edits
 

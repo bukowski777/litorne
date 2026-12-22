@@ -10,6 +10,7 @@ pub struct Tools {
     specs: BTreeMap<String, Value>,
     enabled: BTreeSet<String>,
     pub required: bool,
+    pub repeated_shell: Option<Value>,
 }
 
 #[derive(PartialEq)]
@@ -17,6 +18,29 @@ pub struct Call {
     pub name: String,
     pub data: String,
     pub custom: bool,
+}
+
+impl Call {
+    // Compare aliases without changing the validated payload sent to Codex.
+    pub fn shell_key(&self) -> Option<Value> {
+        if self.custom
+            || !matches!(
+                self.name.as_str(),
+                "exec_command" | "shell_command" | "shell"
+            )
+        {
+            return None;
+        }
+        let mut args: Value = serde_json::from_str(&self.data).ok()?;
+        if self.name == "exec_command"
+            && let Some(map) = args.as_object_mut()
+            && !map.contains_key("command")
+            && let Some(cmd) = map.remove("cmd")
+        {
+            map.insert("command".into(), cmd);
+        }
+        Some(args)
+    }
 }
 
 fn name_ok(name: &str) -> bool {
@@ -144,6 +168,9 @@ impl Tools {
              Start directly with <tool_call> and end with </tool_call>. No introduction, thought label or Markdown. \
              Only report actions confirmed by tool results. Never promise background work.",
         );
+        if self.repeated_shell.is_some() {
+            rules.push_str(" The last two shell calls returned the same result. Use that result or choose a different action. Do not repeat that command.");
+        }
         rules
     }
 
@@ -158,6 +185,9 @@ impl Tools {
         let call = self.check_call(&data)?;
         if !self.enabled.contains(&call.name) {
             return Err(BAD);
+        }
+        if self.repeated_shell.is_some() && self.repeated_shell == call.shell_key() {
+            return Err("Repeated shell call blocked after two identical results");
         }
         Ok(call)
     }

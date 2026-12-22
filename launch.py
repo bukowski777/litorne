@@ -28,6 +28,20 @@ SB = "/usr/bin/sandbox-exec"
 BASE = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LANG": "fr_FR.UTF-8"}
 
 
+def provider_base_url(thinking, budget=None):
+    suffix = "/thinking" if thinking else ""
+    if budget is not None:
+        suffix = f"/thinking/{budget}"
+    return "http://127.0.0.1:18087/v1" + suffix
+
+
+def banner(thinking, budget=None):
+    mode = " · Thinking" if thinking else ""
+    if budget is not None:
+        mode = f" · Thinking {budget}"
+    return f"Litorne · Gemma 4{mode} · Fieldfare · {provider_base_url(thinking, budget)} · local"
+
+
 def stop(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -134,7 +148,7 @@ def client_home(stack, session, workspace_write):
     return home
 
 
-def cli(stack, key, prompt, as_json, workspace_write, session=None):
+def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=None, budget=None):
     home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
@@ -174,7 +188,8 @@ def cli(stack, key, prompt, as_json, workspace_write, session=None):
         'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
         "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
-        'model_providers.litorne={name="Litorne",base_url="http://127.0.0.1:18087/v1",'
+        'model_providers.litorne={name="Litorne",base_url='
+        + json.dumps(provider_base_url(thinking, budget)) + ','
         'env_key="LITORNE_API_KEY",wire_api="responses",request_max_retries=0,'
         'stream_max_retries=0,supports_websockets=false}',
     ]:
@@ -194,6 +209,11 @@ def main():
     mode.add_argument("--connect", action="store_true", help="Use an already running local --serve instance")
     parser.add_argument("--workspace-write", action="store_true",
                         help="Allow this Codex client to edit the current project (default: read-only)")
+    reflection = parser.add_mutually_exclusive_group()
+    reflection.add_argument("--thinking", action="store_true",
+                        help="Enable Gemma thinking for this client")
+    reflection.add_argument("--thinking-budget", type=int, choices=(512, 1024, 2048),
+                        help="Enable Thinking and cap hidden tokens per Responses request")
     parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
     parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
     args = parser.parse_args()
@@ -202,6 +222,10 @@ def main():
             parser.error("--workspace-write applies to a client, not --serve")
         if Path.cwd() in (Path("/"), Path.home().resolve()):
             parser.error("Start --workspace-write in a project directory")
+    if args.serve and args.thinking_budget is not None:
+        parser.error("--thinking-budget applies to a client, not --serve")
+    if args.serve and args.thinking:
+        parser.error("--thinking applies to a client, not --serve")
     if args.serve and (args.prompt is not None or args.json) or args.json and args.prompt is None:
         parser.error("Choose --serve, [--json] PROMPT or interactive mode.")
     if not args.connect and not args.backend:
@@ -218,10 +242,12 @@ def main():
         if not args.serve and not CODEX.is_file():
             parser.error(f"Cannot find Codex at {CODEX}")
         services = () if args.connect else start(stack, args.backend.resolve(strict=True), key)
-        print("Litorne · Gemma 4 · Fieldfare · http://127.0.0.1:18087/v1 · local", file=sys.stderr, flush=True)
+        print(banner(args.thinking, args.thinking_budget), file=sys.stderr, flush=True)
         if args.workspace_write:
             print(f"workspace-write · {Path.cwd()}", file=sys.stderr, flush=True)
-        client = None if args.serve else cli(stack, key, args.prompt, args.json, args.workspace_write, session)
+        client = None if args.serve else cli(
+            stack, key, args.prompt, args.json, args.workspace_write, args.thinking, session, args.thinking_budget
+        )
         while all(proc.poll() is None for proc in services):
             if client is not None:
                 try:

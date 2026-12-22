@@ -9,9 +9,59 @@ use tokio::time::{Duration, timeout};
 
 const BAD: &str = "Invalid stream from local model";
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Thinking {
+    Off,
+    On,
+    Capped(u64),
+}
+
+impl Thinking {
+    pub fn budget(self) -> Option<u64> {
+        match self {
+            Self::Capped(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn confirmation(self, hidden: u64, remaining: u64) -> Self {
+        let Self::Capped(cap) = self else { return self };
+        // Gemma's empty thought frame itself takes four tokens.
+        let left = cap.saturating_sub(hidden).min(remaining.saturating_sub(1));
+        if left < 4 {
+            Self::Off
+        } else {
+            Self::Capped(left)
+        }
+    }
+
+    fn check(self, timings: &Value) -> Check<()> {
+        if self == Self::Off {
+            return Ok(());
+        }
+        let n = timings["reasoning_n"]
+            .as_u64()
+            .ok_or("Missing or inconsistent Fieldfare thinking timings")?;
+        if let Self::Capped(limit) = self {
+            let forced = timings["reasoning_forced"]
+                .as_bool()
+                .ok_or("Missing thinking budget status")?;
+            if n == 0 || n > limit || (forced && n != limit) {
+                return Err("Inconsistent Fieldfare thinking budget");
+            }
+        }
+        Ok(())
+    }
+}
+
 // Both generations use the same fixed loopback endpoint and share the output budget.
-pub async fn generate(key: &str, mut body: Value, events: &mut Events) -> Check<Value> {
-    let (reason, usage, timings) = stream(key, &body, events).await?;
+pub async fn generate(
+    key: &str,
+    mut body: Value,
+    events: &mut Events,
+    thinking: Thinking,
+) -> Check<Value> {
+    let (reason, usage, timings) = stream(key, &body, events, thinking).await?;
     if let Some(expected) = events.pending_call()? {
         // Never execute markup extracted from prose. Ask once from the original history,
         // without feeding back the candidate, and require an identical standalone call.
@@ -32,7 +82,15 @@ pub async fn generate(key: &str, mut body: Value, events: &mut Events) -> Check<
         };
         system.push_str("\nCheck the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.");
         let mut retry = events.verifier();
-        let (stop, used, stats) = stream(key, &body, &mut retry).await?;
+        let mode = thinking.confirmation(timings["reasoning_n"].as_u64().unwrap_or(0), left);
+        let (stop, used, stats) = stream(key, &body, &mut retry, mode).await?;
+        if thinking.budget().is_some()
+            && mode == Thinking::Off
+            && (stats["reasoning_n"].as_u64().unwrap_or(0) != 0
+                || stats["reasoning_forced"] == true)
+        {
+            return Err("Unexpected reasoning in a normal tool confirmation");
+        }
         if used["completion_tokens"].as_u64().is_some_and(|n| n > left) {
             return Err("Tool confirmation exceeded the remaining output budget");
         }
@@ -41,7 +99,12 @@ pub async fn generate(key: &str, mut body: Value, events: &mut Events) -> Check<
     events.finish(&reason, &usage, &timings).await
 }
 
-async fn stream(key: &str, body: &Value, events: &mut Events) -> Check<(String, Value, Value)> {
+async fn stream(
+    key: &str,
+    body: &Value,
+    events: &mut Events,
+    thinking: Thinking,
+) -> Check<(String, Value, Value)> {
     let socket = timeout(
         Duration::from_secs(3),
         TcpStream::connect("127.0.0.1:18086"),
@@ -59,7 +122,12 @@ async fn stream(key: &str, body: &Value, events: &mut Events) -> Check<(String, 
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let request = Request::post("/v1/chat/completions")
+    let endpoint = match thinking {
+        Thinking::Off => "/v1/chat/completions".to_owned(),
+        Thinking::On => "/v1/chat/completions/thinking".to_owned(),
+        Thinking::Capped(n) => format!("/v1/chat/completions/thinking/{n}"),
+    };
+    let request = Request::post(endpoint)
         .header("Host", "127.0.0.1:18086")
         .header("Authorization", format!("Bearer {key}"))
         .header("Content-Type", "application/json")
@@ -70,6 +138,9 @@ async fn stream(key: &str, body: &Value, events: &mut Events) -> Check<(String, 
         .await
         .map_err(|_| "Local model did not respond")?
         .map_err(|_| "Local model connection failed")?;
+    if thinking != Thinking::Off && res.status() == 404 {
+        return Err("Thinking requires the updated Fieldfare engine. Rebuild the M5 profile.");
+    }
     if res.status() != 200 {
         return Err("Fieldfare rejected the request. Check model, key and context length");
     }
@@ -97,6 +168,12 @@ async fn stream(key: &str, body: &Value, events: &mut Events) -> Check<(String, 
             if let Some(data) = buffer.strip_prefix(b"data:") {
                 let data = data.trim_ascii();
                 if data == b"[DONE]" {
+                    thinking.check(&timings)?;
+                    if thinking.budget().is_some()
+                        && usage["completion_tokens"].as_u64() > body["max_tokens"].as_u64()
+                    {
+                        return Err("Fieldfare exceeded the output budget");
+                    }
                     return Ok((finish.ok_or(BAD)?, usage, timings));
                 }
                 let obj: Value = serde_json::from_slice(data).map_err(|_| BAD)?;
@@ -130,4 +207,42 @@ async fn stream(key: &str, body: &Value, events: &mut Events) -> Check<(String, 
         }
     }
     Err("Local model stream interrupted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn confirmations_share_the_cap_and_always_leave_output_space() {
+        let mode = Thinking::Capped(512);
+        assert_eq!(mode.confirmation(240, 400), Thinking::Capped(272));
+        assert_eq!(mode.confirmation(240, 100), Thinking::Capped(99));
+        assert_eq!(mode.confirmation(512, 400), Thinking::Off);
+        assert_eq!(mode.confirmation(300, 2), Thinking::Off);
+        assert_eq!(Thinking::On.confirmation(20, 10), Thinking::On);
+    }
+
+    #[test]
+    fn capped_engine_must_prove_its_counters() {
+        let mode = Thinking::Capped(512);
+        for bad in [
+            json!({}),
+            json!({"reasoning_n":4}),
+            json!({"reasoning_n":513,"reasoning_forced":false}),
+            json!({"reasoning_n":20,"reasoning_forced":true}),
+            json!({"reasoning_n":0,"reasoning_forced":false}),
+        ] {
+            assert!(mode.check(&bad).is_err());
+        }
+        assert!(
+            mode.check(&json!({"reasoning_n":512,"reasoning_forced":true}))
+                .is_ok()
+        );
+        assert!(
+            mode.check(&json!({"reasoning_n":4,"reasoning_forced":false}))
+                .is_ok()
+        );
+    }
 }
