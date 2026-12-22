@@ -16,6 +16,19 @@ import launch  # noqa: E402
 
 
 class ServiceLog(unittest.TestCase):
+    def test_backend_stderr_never_reaches_service_logs(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            backend = folder / "backend"
+            backend.write_text("#!/bin/sh\necho 'synthetic private argument' >&2\n")
+            backend.chmod(0o700)
+            with ExitStack() as stack, patch.object(launch, "BINARY", backend), \
+                    patch.object(launch, "ready", side_effect=lambda proc, *_: proc.wait(timeout=5)), \
+                    patch.object(launch, "SB", "/usr/bin/true"), patch.object(launch.socket, "socket"):
+                launch.start(stack, backend, "k" * 64, folder)
+            for path in folder.glob("*.log"):
+                self.assertNotIn("synthetic private argument", path.read_text())
+
     def test_private_append_only_file_and_no_symlink(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root) / "logs"

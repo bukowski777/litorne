@@ -111,8 +111,8 @@ def start(stack, backend, key, logs=None):
             except OSError:
                 raise RuntimeError(f"Port {port} is already in use. Existing services were left running.") from None
     private = secrets.token_hex(32)
-    engine = spawn(stack, [backend, "--serve"], {**BASE, "HOME": str(Path.home()), ENGINE_KEY: private},
-                   open_log(stack, logs, "engine.log"))
+    # Backend stderr may contain request data. Only persist the bridge's allowlisted counters.
+    engine = spawn(stack, [backend, "--serve"], {**BASE, "HOME": str(Path.home()), ENGINE_KEY: private})
     ready(engine, 18086, private)
     bridge = spawn(stack, [SB, "-f", ROOT / "bridge.sb", "-D", f"PROGRAM={BINARY}", BINARY],
                    {**BASE, API_KEY: key, ENGINE_KEY: private}, open_log(stack, logs, "bridge.log"))
@@ -245,7 +245,7 @@ def main():
     reflection.add_argument("--thinking-budget", type=int, choices=(512, 1024, 2048),
                         help="Enable Thinking and cap hidden tokens per Responses request")
     parser.add_argument("--log", type=Path, metavar="DIR",
-                        help="Append engine and bridge counters to DIR, never prompts or answers")
+                        help="Append request counters and fixed diagnostics to DIR/bridge.log")
     parser.add_argument("--json", action="store_true", help="Codex exec JSON lines")
     parser.add_argument("prompt", nargs="?", help="Run once via codex exec, or omit to open Codex")
     args = parser.parse_args()

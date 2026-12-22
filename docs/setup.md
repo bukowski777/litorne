@@ -83,7 +83,7 @@ Omit `--workspace-write` from the second command to test a real read-only turn. 
 ./launch.py --backend ./examples/fieldfare --log logs
 ```
 
-`bridge.log` holds one JSON line per request: total time, each pass with its prefill and decode counters, the retry type and a fixed error label. `engine.log` holds the error output of the engine. `--log` belongs to the launcher that starts the servers, so `--connect` rejects it. See [what the logs contain](../SECURITY.md#logs).
+`bridge.log` holds one JSON line per request: total time, each pass with its prefill and decode counters, the retry type and a fixed error label. The launcher discards engine stderr because it can contain request data. `--log` belongs to the launcher that starts the servers, so `--connect` rejects it. See [what the logs contain](../SECURITY.md#logs).
 
 ## Use your own backend
 
