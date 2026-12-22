@@ -99,6 +99,8 @@ Avec un [serveur déjà lancé](docs/api.md), utilisez `./launch.py --connect --
 
 Par défaut, Codex peut seulement lire les fichiers. Quittez la session puis utilisez `--workspace-write` pour autoriser ce client à créer, modifier et supprimer des fichiers ordinaires dans le projet courant.
 
+Le lanceur applique `approval_policy="never"` et `skills.include_instructions=false` à ce seul client Codex. Les commandes restent dans les permissions choisies et le prompt ne contient plus le catalogue des skills. La passerelle peut demander une seule fois à Gemma de [régénérer un appel mal formé](docs/api.md#malformed-standalone-calls) dans le budget de tokens restant.
+
 ```sh
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
 ```

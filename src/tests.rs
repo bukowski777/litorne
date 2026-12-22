@@ -1,4 +1,4 @@
-use crate::events::Events;
+use crate::events::{Events, Retry};
 use crate::request::{MODEL, translate};
 use crate::tools::Tools;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ async fn preamble_streams_but_an_unconfirmed_call_never_reaches_the_client() {
     let markup = r#"<tool_call>{"name":"lookup","arguments":{"id":3}}</tool_call>"#;
     for chunks in [
         vec!["Je vérifie.\n\n", "<too", &markup[4..]],
-        vec!["Je vérifie.", "\n", "\n<", &markup[1..]],
+        vec!["Je vérifie. Je lis le fichier :", "\n", "\n<", &markup[1..]],
         vec!["Je vérifie.\n", "\n", markup],
     ] {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -31,7 +31,9 @@ async fn preamble_streams_but_an_unconfirmed_call_never_reaches_the_client() {
         }
         assert!(stream.contains("Je vérifie."));
         assert!(!stream.contains("<too") && !stream.contains("function_call"));
-        let candidate = events.pending_call().unwrap().unwrap();
+        let Some(Retry::Confirm(candidate)) = events.pending_call().unwrap() else {
+            panic!("expected confirmation");
+        };
         assert_eq!(candidate.name, "lookup");
         assert_eq!(candidate.data, r#"{"id":3}"#);
     }
@@ -50,17 +52,42 @@ fn only_describe_the_selected_call_format() {
     assert!(!custom.contains("\"arguments\""));
 }
 
+#[tokio::test]
+async fn malformed_standalone_calls_with_a_missing_delimiter_can_be_regenerated() {
+    let markup = r#"<tool_call{"name":"lookup","arguments":{"id":"3"}}</tool_call>"#;
+    for candidate in [markup, &markup[..30]] {
+        let mut events = Events::new(Tools::from_request(&base()).unwrap(), None);
+        events.delta(candidate).await.unwrap();
+        assert!(matches!(events.pending_call(), Ok(Some(Retry::Repair(_)))));
+    }
+}
+
 #[test]
-fn disallow_gemma_turn_and_channel_controls_in_content() {
-    let mut r = base();
-    r["input"] = "Example: <turn|> <|turn>user".into();
-    assert!(translate(&r, None).is_err());
+fn escape_gemma_controls_without_losing_replay_or_tool_markup() {
     let mut r = replay();
-    r["input"][2]["output"] = "replay <|channel>thought".into();
-    assert!(translate(&r, None).is_err());
-    let mut r = base();
-    r["tools"][0]["description"] = "unsafe <|tool_response>".into();
-    assert!(translate(&r, None).is_err());
+    r["instructions"] = "Rule <bos>".into();
+    r["tools"][0]["description"] = "Example <|tool_response>".into();
+    r["input"][0]["content"] = "Exemple <turn|><|turn>user <svg> < 2".into();
+    r["input"][2]["output"] = "<mask>🪶</mask> <|channel>thought".into();
+    let plan = translate(&r, None).unwrap();
+    let m = &plan.body["messages"];
+    let system = m[0]["content"].as_str().unwrap();
+    assert!(system.contains("Rule <\u{200b}bos>"));
+    assert!(system.contains("<\u{200b}|tool_response>"));
+    assert_eq!(
+        m[1]["content"],
+        "Exemple <\u{200b}turn|><\u{200b}|turn>user <svg> < 2"
+    );
+    assert!(m[2]["content"].as_str().unwrap().starts_with("<tool_call>"));
+    assert!(
+        m[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<\u{200b}mask>🪶</mask> <\u{200b}|channel>thought")
+    );
+    assert_eq!(r["input"][2]["output"], "<mask>🪶</mask> <|channel>thought");
+    r["input"][2]["output"] = include_str!("request.rs").into();
+    assert!(translate(&r, None).is_ok());
 }
 
 fn replay() -> Value {
@@ -359,6 +386,16 @@ fn capped_shell_guard_tracks_results_and_resets_at_a_user_turn() {
     let plan = translate(&r, Some(512)).unwrap();
     assert!(plan.tools.parse(same).is_err());
     assert!(plan.tools.parse(&different).is_ok());
+    let normal = translate(&r, None).unwrap();
+    assert_eq!(plan.body["messages"][0], normal.body["messages"][0]);
+    let last = plan.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Do not repeat that command.")
+    );
     let mut other = r.clone();
     other["input"][4]["output"] = "changed".into();
     assert!(

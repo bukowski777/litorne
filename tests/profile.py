@@ -85,6 +85,22 @@ class ClientHome(unittest.TestCase):
 
 
 class Profile(unittest.TestCase):
+    def test_client_prompt_profile_matches_non_interactive_permissions(self):
+        class FinishedClient:
+            @staticmethod
+            def poll():
+                return 0
+
+        with ExitStack() as stack, patch.object(
+            launch.subprocess, "check_output", return_value="Apple M5"
+        ), patch.object(launch.subprocess, "Popen", return_value=FinishedClient()) as popen:
+            launch.cli(stack, "k" * 64, "Answer OK.", True, False)
+
+        command = popen.call_args.args[0]
+        configs = [command[i + 1] for i, value in enumerate(command[:-1]) if value == "-c"]
+        self.assertIn('approval_policy="never"', configs)
+        self.assertIn("skills.include_instructions=false", configs)
+
     def test_write_flag_is_explicit_and_client_only(self):
         def launch_args(*args):
             return subprocess.run([sys.executable, "-I", ROOT / "launch.py", *args],

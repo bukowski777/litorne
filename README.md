@@ -99,6 +99,8 @@ With a [running server](docs/api.md), use `./launch.py --connect --thinking`. Re
 
 Sessions start read-only. Quit the session and use `--workspace-write` to let this client create, edit and delete ordinary files in the current project.
 
+The launcher sets `approval_policy="never"` and `skills.include_instructions=false` for this Codex client only. Commands must stay within the selected permissions. The prompt omits the skill catalog. The bridge can retry a [malformed tool call](docs/api.md#malformed-standalone-calls) once within the existing token budget.
+
 ```sh
 "$litorne/launch.py" --backend "$litorne/examples/fieldfare" --workspace-write
 ```

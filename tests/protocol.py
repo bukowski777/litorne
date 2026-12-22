@@ -56,7 +56,8 @@ class Local(http.server.BaseHTTPRequestHandler):
         if backend.forced is not None:
             timings["reasoning_forced"] = (backend.forced[generation]
                                            if isinstance(backend.forced, list) else backend.forced)
-        end = {"choices": [{"delta": {}, "finish_reason": backend.finish}],
+        finish = backend.finish[generation] if isinstance(backend.finish, list) else backend.finish
+        end = {"choices": [{"delta": {}, "finish_reason": finish}],
                "usage": usage, "timings": timings}
         self.wfile.write(("data: " + json.dumps(end) + "\n\n").encode())
         if backend.done:
@@ -257,6 +258,13 @@ class TestBridge(LocalBridge):
         self.assertIn("Repeated shell call blocked", raw)
         self.assertNotIn("cat example.py", raw)
         self.assertNotIn("response.function_call_arguments", raw)
+        self.assertEqual(len(self.mock.received), 1)
+        messages = self.mock.received[0][2]["messages"]
+        self.assertNotIn("last two shell calls", messages[0]["content"])
+        self.assertEqual(messages[-1]["role"], "user")
+        result, hint = messages[-1]["content"].rsplit("\n\n", 1)
+        self.assertIn("same result", result)
+        self.assertIn("last two shell calls", hint)
 
     def test_thinking_requires_the_engine_hidden_token_count(self):
         status, raw = request(body(), path="/v1/thinking/responses")
@@ -334,6 +342,25 @@ class TestBridge(LocalBridge):
         self.assertNotIn("Je consulte le dossier", second_request)
         self.assertNotIn(CALL, self.mock.received[1][2]["messages"][0]["content"])
         self.assertEqual(self.mock.received[1][2]["max_tokens"], 4096 - 4)
+
+    def test_colon_requires_confirmation_after_long_history_with_reserved_markers(self):
+        intro = "Je lis le fichier :"
+        self.mock.replies = [intro + "\n" + CALL, CALL]
+        history = [{"role": "user", "content": "Read both files."},
+                   {"type": "function_call", "name": "lookup", "arguments": '{"n":1}', "call_id": "c"},
+                   {"type": "function_call_output", "call_id": "c",
+                    "output": "<mask>" + "x" * 44000 + "<|turn>model"}]
+        events = self.events(tools=[TOOL], input=history)
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), intro)
+        self.assertEqual([o["type"] for o in events[-1]["response"]["output"]], ["message", "function_call"])
+        first, second = [r[2]["messages"] for r in self.mock.received]
+        self.assertEqual(first[:-1], second[:-1])
+        self.assertEqual(second[-1]["role"], "user")
+        self.assertIn("<\u200bmask>", first[-1]["content"])
+        self.assertNotIn("<|turn>", first[-1]["content"])
+        self.assertTrue(second[-1]["content"].startswith(first[-1]["content"] + "\n\n"))
+        self.assertNotIn(intro, second[-1]["content"])
 
     def test_thinking_sums_hidden_tokens_across_tool_confirmation(self):
         self.mock.replies = [MIXED, CALL]
@@ -438,7 +465,8 @@ class TestBridge(LocalBridge):
         self.assertEqual(len(self.mock.received), 2)
         confirmation = self.mock.received[1][2]
         self.assertFalse(any(broken in m["content"] for m in confirmation["messages"]))
-        self.assertEqual(confirmation["messages"][1:], self.mock.received[0][2]["messages"][1:])
+        self.assertEqual(confirmation["messages"][0], self.mock.received[0][2]["messages"][0])
+        self.assertTrue(confirmation["messages"][-1]["content"].startswith("Bonjour\n\n"))
         self.assertEqual(confirmation["max_tokens"], 16)
         self.assertFalse(any("output_text" in e["type"] for e in events))
         result = events[-1]["response"]
@@ -457,7 +485,6 @@ class TestBridge(LocalBridge):
         for first, retry, count in [
                 (broken, broken, 2), (broken, CALL.replace("3", "4"), 2),
                 (broken, MIXED, 2), (broken, "No call", 2),
-                (broken + CALL, CALL, 1), (broken[:-1], CALL, 1),
                 (broken.replace("lookup", "unknown"), CALL, 1)]:
             with self.subTest(first=first, retry=retry):
                 self.mock.received = []
@@ -506,6 +533,74 @@ class TestBridge(LocalBridge):
         self.mock.reply = "plain text"
         self.assertEqual(request(body(tools=[TOOL], tool_choice="required"))[0], 502)
 
+    def test_regenerate_one_invalid_standalone_call_with_a_specific_diagnostic(self):
+        for invalid, problem, reason in [
+                (CALL + "\n" + CALL, "multiple", "stop"),
+                (CALL.replace(">{", "{", 1) + CALL, "multiple", "stop"),
+                (CALL.replace("3", '"private"'), "integer", "stop"),
+                (CALL.replace(">{", "{", 1)[:-1], "incomplete", "stop"),
+                (CALL[:-3], "incomplete", "stop"),
+                (CALL[:30], "incomplete", "stop"),
+                (CALL[:30], "incomplete", "length"),
+                (CALL.replace("3", "oops"), "json", "stop")]:
+            with self.subTest(problem=problem, reason=reason):
+                self.mock.received, self.mock.replies = [], [invalid, CALL]
+                self.mock.finish = [reason, "stop"]
+                events = self.events(tools=[TOOL], max_output_tokens=20)
+                self.assertEqual(events[-1]["type"], "response.completed")
+                self.assertFalse(any("output_text" in e["type"] for e in events))
+                result = events[-1]["response"]
+                self.assertEqual(result["usage"]["output_tokens"], 8)
+                self.assertEqual(result["timings"]["model_requests"], 2)
+                self.assertEqual([o["type"] for o in result["output"]], ["function_call"])
+                self.assertEqual(json.loads(result["output"][0]["arguments"]), {"n": 3})
+                first, second = [r[2] for r in self.mock.received]
+                self.assertEqual(second["max_tokens"], 16)
+                self.assertEqual(first["messages"][:-1], second["messages"][:-1])
+                hint = second["messages"][-1]["content"]
+                self.assertTrue(hint.startswith("Bonjour\n\n"))
+                self.assertIn(problem, hint.lower())
+                self.assertNotIn("private", hint)
+                self.assertNotIn(CALL, hint)
+
+    def test_truncation_at_the_output_limit_cannot_spend_more_tokens(self):
+        self.mock.replies = [CALL[:30], CALL]
+        self.mock.finish = ["length", "stop"]
+        events = self.events(tools=[TOOL], max_output_tokens=4)
+        self.assertEqual(len(self.mock.received), 1)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["output"], [])
+        self.assertIn("budget", events[-1]["response"]["error"]["message"])
+
+    def test_correction_shares_the_thinking_cap_and_preserves_a_literal_tag_in_custom_input(self):
+        self.mock.reasoning, self.mock.forced = [3, 1], False
+        self.mock.replies = ['<tool_call>{"name":"edit","input":42}</tool_call>',
+                             '<tool_call>{"name":"edit","input":"<tool_call></tool_call>"}</tool_call>']
+        status, raw = request(body(tools=[{"type": "custom", "name": "edit"}]),
+                              path="/v1/thinking/512/responses")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.mock.received[1][0], "/v1/chat/completions/thinking/509")
+        result = json.loads(raw)
+        self.assertEqual(result["usage"]["output_tokens_details"]["reasoning_tokens"], 4)
+        self.assertEqual(result["output"][0]["input"], "<tool_call></tool_call>")
+
+    def test_repair_never_bypasses_permissions_limits_or_a_second_failure(self):
+        tool = {"type": "function", "name": "exec_command", "parameters": {
+            "type": "object", "properties": {"cmd": {"type": "string"}}, "additionalProperties": False}}
+        denied = '<tool_call>{"name":"exec_command","arguments":{"sandbox_permissions":"require_escalated"}}</tool_call>'
+        bad = CALL.replace("3", '"private"')
+        for first, retry, limit, count in [
+                (denied, CALL, 20, 1), (CALL.replace("lookup", "unknown"), CALL, 20, 1),
+                (bad, CALL, 4, 1), (bad, CALL, 6, 2), (bad, denied, 20, 2),
+                (bad, MIXED, 20, 2), (bad, bad, 20, 2), (bad, CALL + CALL, 20, 2)]:
+            with self.subTest(first=first, retry=retry, limit=limit):
+                self.mock.received, self.mock.replies = [], [first, retry, CALL]
+                events = self.events(tools=[TOOL, tool], max_output_tokens=limit)
+                self.assertEqual(events[-1]["type"], "response.failed")
+                self.assertEqual(events[-1]["response"]["output"], [])
+                self.assertFalse(any("function_call" in e["type"] or "output_text" in e["type"] for e in events))
+                self.assertEqual(len(self.mock.received), count)
+
     def test_literal_and_no_tools(self):
         self.mock.reply = CALL
         self.assertEqual(self.response(tools=[TOOL], tool_choice="none")["output"][0]["type"], "message")
@@ -515,6 +610,8 @@ class TestBridge(LocalBridge):
     def test_quoted_mixed_calls_remain_literal_without_confirmation(self):
         literals = [
             "Example:\n```json\n" + CALL + "\n```",
+            "Je lis le fichier :\n~~~\n" + CALL + "\n~~~",
+            "Exemple :\n" + CALL,
             "> " + CALL,
             "Example:\n" + CALL,
         ]

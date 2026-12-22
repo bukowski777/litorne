@@ -1,5 +1,5 @@
 use crate::request::MODEL;
-use crate::tools::{Call, Check, OPEN, Tools};
+use crate::tools::{Call, CallError, Check, OPEN, Tools};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
@@ -7,6 +7,11 @@ use tokio::sync::mpsc::Sender;
 const CALL_LINE: &str = "\n<tool_call>";
 const MISSING_DELIMITER: &str = "<tool_call{";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
+
+pub enum Retry {
+    Confirm(Call),
+    Repair(&'static str),
+}
 
 #[derive(Clone, Copy)]
 struct Counts {
@@ -35,7 +40,8 @@ pub struct Events {
     message_id: String,
     text: String,
     sent: usize,
-    verified: Option<(Call, Counts)>,
+    call: Option<Call>,
+    retry_counts: Option<Counts>,
     started: bool,
     tools: Tools,
 }
@@ -49,7 +55,8 @@ impl Events {
             message_id: id("msg"),
             text: String::new(),
             sent: 0,
-            verified: None,
+            call: None,
+            retry_counts: None,
             started: false,
             response: json!({"id":id("resp"), "object":"response",
                 "created_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
@@ -177,31 +184,47 @@ impl Events {
         )
     }
 
-    pub fn pending_call(&self) -> Check<Option<Call>> {
+    pub fn pending_call(&mut self) -> Check<Option<Retry>> {
         let pending = &self.text[self.sent..];
-        // Gemma sometimes omits the opening '>'. Validate the intended JSON
-        // only for comparison with a separate, strictly formatted generation.
-        if !self.started
-            && self.tools.active()
-            && let Some(rest) = pending.trim_start().strip_prefix(MISSING_DELIMITER)
-        {
-            return self.tools.parse(&format!("{OPEN}{{{rest}")).map(Some);
+        if !self.tools.active() || pending.trim().is_empty() {
+            return Ok(None);
         }
-        if !self.started || !self.tools.active() || !pending.starts_with(CALL_LINE) {
+        if !self.started {
+            // A missing '>' has an unambiguous interpretation. Require the exact
+            // same validated call on the second pass, as for a call after prose.
+            let repaired = pending
+                .trim_start()
+                .strip_prefix(MISSING_DELIMITER)
+                .map(|rest| format!("{OPEN}{{{rest}"));
+            return match self.tools.parse(repaired.as_deref().unwrap_or(pending)) {
+                Ok(call) if repaired.is_some() => Ok(Some(Retry::Confirm(call))),
+                Ok(call) => {
+                    self.call = Some(call);
+                    Ok(None)
+                }
+                Err(CallError::Malformed(problem)) => Ok(Some(Retry::Repair(problem))),
+                Err(CallError::Blocked(problem)) => Err(problem),
+            };
+        }
+        if !pending.starts_with(CALL_LINE) {
             return Ok(None);
         }
         let prose = self.text[..self.sent].trim_end();
-        if prose.ends_with(':')
-            || prose.contains("```")
-            || prose.contains("~~~")
-            || prose.contains(OPEN)
-        {
+        let example = prose
+            .strip_suffix(':')
+            .and_then(|s| s.split_whitespace().next_back())
+            .is_some_and(|word| {
+                ["example", "examples", "exemple", "exemples"]
+                    .iter()
+                    .any(|label| word.eq_ignore_ascii_case(label))
+            });
+        if example || prose.contains("```") || prose.contains("~~~") || prose.contains(OPEN) {
             return Ok(None);
         }
         if pending.len() > 131_072 {
             return Err("Tool call too large");
         }
-        self.tools.parse(pending).map(Some)
+        Ok(Some(Retry::Confirm(self.tools.parse(pending)?)))
     }
 
     pub fn verifier(&self) -> Self {
@@ -210,17 +233,23 @@ impl Events {
 
     pub fn verify(
         &mut self,
-        expected: Call,
+        request: Retry,
         retry: Self,
         reason: &str,
         usage: &Value,
         timings: &Value,
     ) -> Check<()> {
-        if reason != "stop" || retry.started || self.tools.parse(&retry.text)? != expected {
+        if reason != "stop" || retry.started {
             return Err(UNCONFIRMED);
         }
-        let counts = Self::read_counts(usage, timings)?;
-        self.verified = Some((expected, counts));
+        let call = self.tools.parse(&retry.text)?;
+        if let Retry::Confirm(expected) = request
+            && call != expected
+        {
+            return Err(UNCONFIRMED);
+        }
+        self.retry_counts = Some(Self::read_counts(usage, timings)?);
+        self.call = Some(call);
         self.text.truncate(self.sent);
         Ok(())
     }
@@ -355,7 +384,7 @@ impl Events {
             first.cached,
             first.processed,
         );
-        if let Some((_, second)) = &self.verified {
+        if let Some(second) = self.retry_counts {
             prompt = prompt.checked_add(second.prompt).ok_or("Invalid usage")?;
             tokens = tokens.checked_add(second.output).ok_or("Invalid usage")?;
             reasoning = reasoning
@@ -384,18 +413,14 @@ impl Events {
                 stats[key] = timings[key].clone();
             }
         }
-        self.response["timings"] = if self.verified.is_some() {
+        self.response["timings"] = if self.retry_counts.is_some() {
             json!({"cache_n":cached,"prompt_n":processed,"predicted_n":tokens,
                 "reasoning_n":reasoning,"model_requests":2})
         } else {
             stats
         };
         if let Some(forced) = first.forced {
-            let retry_forced = self
-                .verified
-                .as_ref()
-                .and_then(|(_, c)| c.forced)
-                .unwrap_or(false);
+            let retry_forced = self.retry_counts.and_then(|c| c.forced).unwrap_or(false);
             self.response["timings"]["reasoning_forced"] = (forced || retry_forced).into();
         }
         if incomplete && reasoning > 0 && self.text.trim().is_empty() {
@@ -404,14 +429,10 @@ impl Events {
         let item = if self.started {
             self.flush_to(self.text.len()).await?;
             self.end_text(status).await?
-        } else if !incomplete && let Some((call, _)) = self.verified.take() {
-            // A standalone retry has no introductory message at index zero.
+        } else if !incomplete && let Some(call) = self.call.take() {
             self.tool(call, 0).await?
         } else {
-            if incomplete || !self.tools.active() || self.text.trim().is_empty() {
-                return Err("Empty response or unfinished tool call");
-            }
-            self.tool(self.tools.parse(&self.text)?, 0).await?
+            return Err("Empty response or unfinished tool call");
         };
         self.emit(
             "response.output_item.done",
@@ -419,7 +440,7 @@ impl Events {
         )
         .await?;
         let mut output = vec![item];
-        if let Some((call, _)) = self.verified.take() {
+        if let Some(call) = self.call.take() {
             let tool = self.tool(call, 1).await?;
             self.emit(
                 "response.output_item.done",

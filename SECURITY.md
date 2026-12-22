@@ -10,7 +10,7 @@ Review `--backend` before use. The launcher script itself starts with your accou
 | --- | --- |
 | Fieldfare | A separate executable. The example pins its SHA-256, loads the configured files and accepts connections on `127.0.0.1:18086`. A replacement backend must provide its own confinement. |
 | Rust bridge | Accepts direct loopback requests on `127.0.0.1:18087` and connects only to Fieldfare. It rejects browser-origin headers, unexpected hosts, compressed requests, missing keys and request bodies over 1 MiB. |
-| Codex client | Uses a temporary home and model profile. Startup update checks, analytics, web search, hooks, plugins and secondary agents are disabled for the session. |
+| Codex client | Uses a temporary home and model profile. The launcher disables approval requests and omits the skill catalog from the prompt. Startup update checks, analytics, web search, hooks, plugins and secondary agents are disabled for the session. |
 | Codex tools | Codex applies a per-client filesystem policy. Commands are read-only by default. An explicit `--workspace-write` allows changes in the current project. Command networking stays disabled. The bridge validates tool calls and never executes commands. |
 
 The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
@@ -40,7 +40,7 @@ Both profiles keep the system temporary roots read-only outside the workspace. T
 
 - The CLI process retains its normal operating-system rights. Its command sandbox permits some system and temporary paths. Read-only access is sufficient to disclose data. The profile denies common workspace paths such as `.env`, `.ssh`, `.aws` and `.codex`, but cannot recognize every secret.
 - Prompt injection is possible through project files, instructions and tool output. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
-- When prose precedes a proposed call or a standalone block [lacks its opening delimiter](docs/api.md#missing-opening-delimiter), [format confirmation](docs/api.md#when-a-model-writes-an-introduction-before-a-tool-call) is another generation from the same model. It cannot grant permissions or substitute for human review.
+- When prose precedes a proposed call or a standalone block [lacks its opening delimiter](docs/api.md#missing-opening-delimiter), the same model must produce a matching standalone call. For a [malformed standalone call](docs/api.md#malformed-standalone-calls), it can generate a fresh call from the original history. Both paths apply the same tool and permission checks. Neither grants permissions or substitutes for human review.
 - A malicious process under the same account could read process state or modify local files. The digest covers the server executable only. Use a separate macOS account when stronger isolation is needed.
 - Apple has deprecated `sandbox-exec`. Check the profiles on your macOS release. Keep the launcher’s failure behavior intact if a sandbox is unavailable.
 - The model’s answer about its hardware reflects the session instructions. Check the actual processes, files and sockets for an independent observation.

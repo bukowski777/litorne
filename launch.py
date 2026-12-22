@@ -182,6 +182,7 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         f'default_permissions="{profile}"',
         f"permissions.{profile}.filesystem=" + filesystem,
         f"permissions.{profile}.network.enabled=false",
+        'approval_policy="never"', "skills.include_instructions=false",
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
         'shell_environment_policy.inherit="core"',

@@ -141,12 +141,39 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
     }
     if tools.active() {
         system.push(tools.instructions());
+        if tools.repeated_shell.is_some() {
+            append_hint(
+                &mut messages,
+                "The last two shell calls returned the same result. Use that result or choose a different action. Do not repeat that command.",
+            )?;
+        }
     }
     if !system.is_empty() {
         messages.insert(0, json!({"role":"system","content":system.join("\n\n")}));
     }
-    // Fieldfare renders raw text inside Gemma's chat template. Keep control tokens
-    // out of every source of content including tool results and descriptions.
+    // Escape only the rendered copy, after joining all sources of content.
+    for message in &mut messages {
+        if let Value::String(content) = &mut message["content"] {
+            escape_controls(content);
+        }
+    }
+    Ok(messages)
+}
+
+// Keep the entire original prompt as a prefix for Fieldfare's KV cache.
+pub fn append_hint(messages: &mut [Value], hint: &str) -> Check<()> {
+    let Some(last) = messages.last_mut().filter(|m| m["role"] == "user") else {
+        return Err("Missing final user message");
+    };
+    let Value::String(content) = &mut last["content"] else {
+        return Err("Missing user content");
+    };
+    content.push_str("\n\n");
+    content.push_str(hint);
+    Ok(())
+}
+
+fn escape_controls(content: &mut String) {
     const MARKERS: &[&str] = &[
         "<bos>",
         "<eos>",
@@ -173,14 +200,22 @@ fn history(req: &Value, tools: &mut Tools, capped: bool) -> Check<Vec<Value>> {
         "<|video|>",
         "<|\"|>",
     ];
-    if messages.iter().any(|m| {
-        m["content"]
-            .as_str()
-            .is_some_and(|s| MARKERS.iter().any(|k| s.contains(k)))
-    }) {
-        return Err("Reserved Gemma template marker in content");
+    let mut escaped = String::new();
+    let mut start = 0;
+    for (at, _) in content.match_indices('<') {
+        if MARKERS
+            .iter()
+            .any(|marker| content[at..].starts_with(marker))
+        {
+            escaped.push_str(&content[start..=at]);
+            escaped.push('\u{200b}');
+            start = at + 1;
+        }
     }
-    Ok(messages)
+    if start != 0 {
+        escaped.push_str(&content[start..]);
+        *content = escaped;
+    }
 }
 
 pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {

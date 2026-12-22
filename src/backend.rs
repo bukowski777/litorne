@@ -1,4 +1,5 @@
-use crate::events::Events;
+use crate::events::{Events, Retry};
+use crate::request::append_hint;
 use crate::tools::Check;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1};
@@ -62,10 +63,10 @@ pub async fn generate(
     thinking: Thinking,
 ) -> Check<Value> {
     let (reason, usage, timings) = stream(key, &body, events, thinking).await?;
-    if let Some(expected) = events.pending_call()? {
-        // Never execute markup extracted from prose. Ask once from the original history,
-        // without feeding back the candidate, and require an identical standalone call.
-        if reason != "stop" {
+    if let Some(request) = events.pending_call()? {
+        // Never feed the model its candidate. Only a malformed standalone call
+        // can be regenerated without an exact match.
+        if reason != "stop" && !(reason == "length" && matches!(request, Retry::Repair(_))) {
             return Err("Incomplete tool request");
         }
         let (_, used_tokens) = Events::counts(&usage, &timings)?;
@@ -74,13 +75,17 @@ pub async fn generate(
             .unwrap_or(0)
             .saturating_sub(used_tokens);
         if left == 0 {
-            return Err("No output budget left to confirm the tool call");
+            return Err("No output budget left to retry the tool call");
         }
         body["max_tokens"] = Value::from(left);
-        let Value::String(system) = &mut body["messages"][0]["content"] else {
-            return Err("Missing tool instructions");
+        let hint = match &request {
+            Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
+            Retry::Repair(problem) => format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text."),
         };
-        system.push_str("\nCheck the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.");
+        append_hint(
+            body["messages"].as_array_mut().ok_or("Missing messages")?,
+            &hint,
+        )?;
         let mut retry = events.verifier();
         let mode = thinking.confirmation(timings["reasoning_n"].as_u64().unwrap_or(0), left);
         let (stop, used, stats) = stream(key, &body, &mut retry, mode).await?;
@@ -94,7 +99,8 @@ pub async fn generate(
         if used["completion_tokens"].as_u64().is_some_and(|n| n > left) {
             return Err("Tool confirmation exceeded the remaining output budget");
         }
-        events.verify(expected, retry, &stop, &used, &stats)?;
+        events.verify(request, retry, &stop, &used, &stats)?;
+        return events.finish(&stop, &usage, &timings).await;
     }
     events.finish(&reason, &usage, &timings).await
 }

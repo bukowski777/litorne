@@ -5,6 +5,22 @@ pub const OPEN: &str = "<tool_call>";
 const CLOSE: &str = "</tool_call>";
 pub type Check<T> = Result<T, &'static str>;
 
+// Only format errors may be sent back to the model. Never include generated
+// text or tool arguments in a diagnostic.
+#[derive(Debug)]
+pub enum CallError {
+    Malformed(&'static str),
+    Blocked(&'static str),
+}
+
+impl From<CallError> for &'static str {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Malformed(message) | CallError::Blocked(message) => message,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Tools {
     specs: BTreeMap<String, Value>,
@@ -168,46 +184,73 @@ impl Tools {
              Start directly with <tool_call> and end with </tool_call>. No introduction, thought label or Markdown. \
              Only report actions confirmed by tool results. Never promise background work.",
         );
-        if self.repeated_shell.is_some() {
-            rules.push_str(" The last two shell calls returned the same result. Use that result or choose a different action. Do not repeat that command.");
-        }
         rules
     }
 
-    pub fn parse(&self, raw: &str) -> Check<Call> {
-        const BAD: &str = "Invalid or unadvertised tool call";
-        let inner = raw
-            .trim()
-            .strip_prefix(OPEN)
-            .and_then(|v| v.strip_suffix(CLOSE))
-            .ok_or(BAD)?;
-        let data: Value = serde_json::from_str(inner).map_err(|_| BAD)?;
-        let call = self.check_call(&data)?;
-        if !self.enabled.contains(&call.name) {
-            return Err(BAD);
+    pub fn parse(&self, raw: &str) -> Result<Call, CallError> {
+        use CallError::{Blocked, Malformed};
+        const INCOMPLETE: CallError =
+            Malformed("Incomplete tool call. Close the JSON and the </tool_call> tag.");
+        let mut rest = raw.trim();
+        let mut multiple = false;
+        loop {
+            let inner = rest.strip_prefix(OPEN).ok_or(INCOMPLETE)?;
+            // Read exactly one JSON value. A tag inside a quoted argument is data.
+            let mut values = serde_json::Deserializer::from_str(inner).into_iter::<Value>();
+            let data = values.next().ok_or(INCOMPLETE)?.map_err(|e| {
+                if e.is_eof() {
+                    INCOMPLETE
+                } else {
+                    Malformed("Invalid JSON in the tool call.")
+                }
+            })?;
+            if let Some(name) = data["name"].as_str()
+                && !self.enabled.contains(name)
+            {
+                return Err(Blocked("Unadvertised or disabled tool"));
+            }
+            let call = self.check_call(&data)?;
+            if self.repeated_shell.is_some() && self.repeated_shell == call.shell_key() {
+                return Err(Blocked(
+                    "Repeated shell call blocked after two identical results",
+                ));
+            }
+            rest = inner[values.byte_offset()..]
+                .trim_start()
+                .strip_prefix(CLOSE)
+                .ok_or(INCOMPLETE)?
+                .trim_start();
+            if rest.is_empty() {
+                return if multiple {
+                    Err(Malformed(
+                        "Multiple tool calls. Choose just one next action.",
+                    ))
+                } else {
+                    Ok(call)
+                };
+            }
+            if !rest.starts_with(OPEN) {
+                return Err(Malformed("Unexpected text after </tool_call>."));
+            }
+            multiple = true;
         }
-        if self.repeated_shell.is_some() && self.repeated_shell == call.shell_key() {
-            return Err("Repeated shell call blocked after two identical results");
-        }
-        Ok(call)
     }
 
     // History may contain a declared tool that tool_choice disables for the next turn.
-    pub fn check_call(&self, data: &Value) -> Check<Call> {
-        const BAD: &str = "Invalid or unadvertised tool call";
-        if data.as_object().is_none_or(|o| o.len() != 2) {
-            return Err(BAD);
-        }
-        let name = data["name"].as_str().ok_or(BAD)?;
-        let spec = self.specs.get(name).ok_or(BAD)?;
+    pub fn check_call(&self, data: &Value) -> Result<Call, CallError> {
+        use CallError::{Blocked, Malformed};
+        let name = data["name"]
+            .as_str()
+            .ok_or(Malformed("Missing string tool name."))?;
+        let spec = self.specs.get(name).ok_or(Blocked("Unadvertised tool"))?;
         let custom = spec["type"] == "custom";
         let payload = if custom {
-            data["input"].as_str().ok_or(BAD)?.to_string()
+            data["input"]
+                .as_str()
+                .ok_or(Malformed("Custom tool input must be a string."))?
+                .to_string()
         } else {
             let args = &data["arguments"];
-            if !args.is_object() || !valid(&spec["parameters"], args, 0) {
-                return Err(BAD);
-            }
             if matches!(
                 name,
                 "exec_command" | "shell_command" | "shell" | "write_stdin"
@@ -218,10 +261,16 @@ impl Tools {
                     .iter()
                     .any(|k| args.get(k).is_some()))
             {
-                return Err("Permission overrides are disabled");
+                return Err(Blocked("Permission overrides are disabled"));
             }
+            validate(&spec["parameters"], args, 0).map_err(Malformed)?;
             args.to_string()
         };
+        if data.as_object().is_none_or(|o| o.len() != 2) {
+            return Err(Malformed(
+                "Unexpected tool call fields. Use only name and arguments or input.",
+            ));
+        }
         Ok(Call {
             name: name.to_owned(),
             data: payload,
@@ -263,9 +312,9 @@ fn size_ok(schema: &Value, size: usize, min: &str, max: &str) -> bool {
 }
 
 // The client still owns the final security decision and any custom grammar checks.
-fn valid(schema: &Value, value: &Value, depth: usize) -> bool {
+fn validate(schema: &Value, value: &Value, depth: usize) -> Check<()> {
     if depth > 16 || schema == false {
-        return false;
+        return Err("An argument is not allowed by the tool schema.");
     }
     let matches_type = |ty: &str| match ty {
         "string" => value.is_string(),
@@ -283,20 +332,34 @@ fn valid(schema: &Value, value: &Value, depth: usize) -> bool {
         Some(Value::Array(types)) => types.iter().any(|t| t.as_str().is_some_and(matches_type)),
         _ => false,
     };
-    if !typed
-        || schema.get("const").is_some_and(|c| c != value)
+    if !typed {
+        return Err(match schema["type"].as_str() {
+            Some("integer") => "Expected an integer argument.",
+            Some("string") => "Expected a string argument.",
+            Some("number") => "Expected a numeric argument.",
+            Some("boolean") => "Expected a boolean argument.",
+            Some("object") => "Expected a JSON object for arguments.",
+            Some("array") => "Expected an array argument.",
+            _ => "Wrong argument type for the tool schema.",
+        });
+    }
+    if schema.get("const").is_some_and(|c| c != value)
         || schema["enum"]
             .as_array()
             .is_some_and(|a| !a.contains(value))
     {
-        return false;
+        return Err("An argument is outside the allowed set of values.");
     }
-    if let Some(n) = value.as_f64() {
-        return schema["minimum"].as_f64().is_none_or(|min| n >= min)
-            && schema["maximum"].as_f64().is_none_or(|max| n <= max);
+    if let Some(n) = value.as_f64()
+        && (schema["minimum"].as_f64().is_some_and(|min| n < min)
+            || schema["maximum"].as_f64().is_some_and(|max| n > max))
+    {
+        return Err("A numeric argument is outside its allowed range.");
     }
-    if let Some(t) = value.as_str() {
-        return size_ok(schema, t.chars().count(), "minLength", "maxLength");
+    if let Some(t) = value.as_str()
+        && !size_ok(schema, t.chars().count(), "minLength", "maxLength")
+    {
+        return Err("A string argument is outside its allowed length.");
     }
     if let Some(obj) = value.as_object() {
         let props = &schema["properties"];
@@ -305,18 +368,20 @@ fn valid(schema: &Value, value: &Value, depth: usize) -> bool {
                 .iter()
                 .all(|k| k.as_str().is_some_and(|k| obj.contains_key(k)))
         {
-            return false;
+            return Err("A required tool argument is missing.");
         }
-        return obj.iter().all(|(k, v)| {
+        return obj.iter().try_for_each(|(k, v)| {
             let sub = props.get(k).unwrap_or(&schema["additionalProperties"]);
-            valid(sub, v, depth + 1)
+            validate(sub, v, depth + 1)
         });
     }
     if let Some(items) = value.as_array() {
         if !size_ok(schema, items.len(), "minItems", "maxItems") {
-            return false;
+            return Err("An array argument has the wrong number of items.");
         }
-        return items.iter().all(|v| valid(&schema["items"], v, depth + 1));
+        return items
+            .iter()
+            .try_for_each(|v| validate(&schema["items"], v, depth + 1));
     }
-    true
+    Ok(())
 }
