@@ -48,6 +48,18 @@ Thinking capped at 512 tokens passed 19 tasks on that previous build, took 634 s
 
 On AC power, `tests/benchmark.py` measured a median of 120.5 tok/s in the read-only profile and 122.5 tok/s with `--workspace-write`. The baseline measured 132.7 tok/s read-only earlier that day, under a different load.
 
+## v0.3.0 throughput on a 32 GB M5
+
+On 22 December 2026 we ran the [read-only benchmark](#run-it) on an Apple M5 with 32 GB of memory, AC power, macOS 27.3 and Codex CLI 0.179.0. We used the release build of `6a562a9` (Rust 1.100.1) after the review fixes and the installed Fieldfare executable (SHA-256 prefix `e1d3c44e`). Thinking was off. One shared server handled the warm-up and all three timed clients.
+
+| Turn | Output tokens | Uncached input tokens | Wall time | End-to-end tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1,603 | 232 | 31.49 s | 50.90 |
+| 2 | 1,640 | 236 | 26.03 s | 63.01 |
+| 3 | 1,590 | 235 | 23.39 s | 67.97 |
+
+All three file reads and response checks passed. The median was **63.01 tok/s**, above the 50 tok/s target. The median turn took 26.03 s. This single series used a different Fieldfare build from the v0.2.1 measurements below, with no attempt to match background load. It measures the full Codex turn and cannot establish a speedup attributable to the bridge alone.
+
 ## v0.2.1 experimental
 
 The v0.2.1 launcher keeps the path in Codex's system message stable for successive connections to one bridge in the same project and permission mode. Each client starts with an empty directory. Fieldfare still checks the exact token prefix and its retained context. A different project, a change to the conversation or a long response can reduce reuse.

@@ -36,6 +36,8 @@ On LiveCodeBench v6 programming problems, [Google reports 77.1%](https://deepmin
 
 In v0.3.0, Gemma writes [shell commands as plain text](docs/api.md#raw-shell-commands). On a 24 GB M5 Pro, the [tested build](docs/benchmark.md#v030-task-success) passed **19 of 24 tasks** (up from 10) and **6 of 10 controls** (up from 1). Each build ran once with the same Fieldfare engine.
 
+On a **32 GB M5** on AC power, v0.3.0 reached a median of **63.01 tok/s** over [three read-only Codex turns](docs/benchmark.md#v030-throughput-on-a-32-gb-m5). The turns measured 50.90, 63.01 and 67.97 tok/s, including CLI startup, a file read and the answer. All three cleared the 50 tok/s target. The historical tests used a different Fieldfare build. Background load was uncontrolled, so these runs cannot isolate the effect of the new bridge.
+
 ### Historical v0.2.1 results
 
 In normal mode on a 32 GB Mac on AC power, v0.2.1 exceeded 50 tok/s on **7 of 9 read-only turns**. All 18 file reads across both versions succeeded.

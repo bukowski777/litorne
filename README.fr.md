@@ -36,6 +36,8 @@ Sur les exercices de programmation de LiveCodeBench v6, [Google publie 77,1 %](h
 
 Dans la v0.3.0, Gemma écrit les [commandes shell en texte brut](docs/api.md#raw-shell-commands). Sur un M5 Pro de 24 Go, la [version évaluée](docs/benchmark.md#v030-task-success) a réussi **19 tâches sur 24** contre 10 et **6 témoins sur 10** contre 1. Chaque version a été évaluée une seule fois, avec le même moteur Fieldfare.
 
+Sur un **M5 de 32 Go** alimenté sur secteur, la v0.3.0 a atteint une médiane de **63,01 tok/s** sur [trois tours Codex en lecture seule](docs/benchmark.md#v030-throughput-on-a-32-gb-m5). Les trois tours ont dépassé le seuil de 50 tok/s avec 50,90, 63,01 et 67,97 tok/s, lancement du client, lecture du fichier et réponse compris. Les essais historiques utilisaient une autre compilation de Fieldfare et la charge du Mac n’a pas été contrôlée. Ces mesures ne permettent donc pas d’isoler l’effet de la nouvelle passerelle.
+
 ### Résultats historiques de la v0.2.1
 
 Sur un Mac de 32 Go alimenté sur secteur, en mode normal, la v0.2.1 a dépassé 50 tok/s sur **7 des 9 tours** en lecture seule. Les 18 lectures de fichier des deux versions ont réussi.
