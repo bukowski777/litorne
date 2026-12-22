@@ -14,8 +14,11 @@ concurrency:
 
 jobs:
   model-free:
-    # The launcher and the bridge profile need macOS sandbox-exec.
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
