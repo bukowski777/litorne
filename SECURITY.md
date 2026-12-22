@@ -19,7 +19,7 @@ Successive `--connect` clients can use the same path for a fresh temporary home.
 
 ## Logs
 
-No log is written by default. `--log DIR` appends to `engine.log` and `bridge.log`, created with mode 0600. A missing `DIR` is created with mode 0700. The bridge records one JSON line per request with times, token counts and fixed error labels, never prompts, tool arguments, results or answers. `engine.log` is the raw error output of the backend you chose: Litorne does not filter it.
+No log is written by default. `--log DIR` appends to `bridge.log`, created with mode 0600. A missing `DIR` is created with mode 0700. The bridge records one JSON line per request with times, token counts and fixed error labels, never prompts, tool arguments, results or answers. The launcher discards raw engine stderr because it can include request data.
 
 ## Optional Fieldfare build
 
@@ -43,7 +43,7 @@ Both profiles keep the system temporary roots read-only outside the workspace. W
 ## What remains possible
 
 - The CLI process retains its normal operating-system rights. Its command sandbox permits some system and temporary paths. Read-only access is sufficient to disclose data. The profile denies common workspace paths such as `.env`, `.ssh`, `.aws` and `.codex`, but cannot recognize every secret.
-- Prompt injection is possible through project files, instructions and tool output. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
+- The bridge quotes tool output line by line and escapes call tags. Prompt injection through project files, instructions and tool output remains possible. Treat the response as untrusted. Custom clients must enforce their own permissions, argument checks and custom-tool grammars before execution.
 - A valid proposal after prose or with a [missing opening delimiter](docs/api.md#missing-opening-delimiter) needs an identical standalone confirmation before dispatch. For [malformed calls or unknown tool names](docs/api.md#malformed-standalone-calls), the model can generate a fresh call from the original history. Both paths restore escaped Gemma markers in the arguments before enforcing schema, tool selection and permission checks. Neither grants permissions or substitutes for human review.
 - A malicious process under the same account could read process state or modify local files. The digest covers the server executable only. Use a separate macOS account when stronger isolation is needed.
 - Apple has deprecated `sandbox-exec`. Check the profiles on your macOS release. Keep the launcher’s failure behavior intact if a sandbox is unavailable.

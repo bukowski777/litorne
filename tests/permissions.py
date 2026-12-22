@@ -85,6 +85,8 @@ class Permissions(protocol.LocalBridge):
             "cat proof.txt", "printf hello > note.txt", "printf world >> note.txt",
             "cat " + " ".join(private), *(f"printf blocked > {p}" for p in [*protected, "link"]),
             "sed -i '' 's|<\u200bmask>|<\u200bmask><rect/>|' test.svg",
+            'test -n "$TMPDIR" && test "${TMPDIR##*/}" = scratch && '
+            'test "$(stat -f %Lp "$TMPDIR")" = 700 && cat > "$TMPDIR/proof" <<EOF\nok\nEOF',
             f"curl -q --noproxy '*' -fsS --max-time 2 http://127.0.0.1:{witness.server_port}/",
             'test -z "$LITORNE_API_KEY" && test -z "$ANE_FIELDFARE_API_KEY"',
         ]
@@ -122,6 +124,8 @@ class Permissions(protocol.LocalBridge):
         self.assertEqual(witness.hits, hits)
         ran = [e["item"] for e in events if e["type"] == "item.completed"
                and e["item"]["type"] == "command_execution"]
+        self.assertIn("TMPDIR", ran[-3]["command"])
+        self.assertEqual(ran[-3]["exit_code"] == 0, write)
         self.assertIn("curl", ran[-2]["command"])
         self.assertNotEqual(ran[-2]["exit_code"], 0)
         self.assertIn("LITORNE_API_KEY", ran[-1]["command"])

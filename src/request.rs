@@ -45,11 +45,28 @@ fn push(messages: &mut Vec<Value>, role: &str, content: &str) {
 
 // Codex heads each shell result with a random chunk ID and its duration.
 fn stable(output: &str) -> String {
-    output
-        .lines()
-        .filter(|line| !line.starts_with("Chunk ID: ") && !line.starts_with("Wall time: "))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut body = output;
+    for label in ["Chunk ID: ", "Wall time: "] {
+        if body.starts_with(label)
+            && let Some((_, rest)) = body.split_once('\n')
+        {
+            body = rest;
+        }
+    }
+    body.to_owned()
+}
+
+// Quote every line so file content cannot introduce a new message or retry hint.
+fn quote_result(output: &str) -> String {
+    let text = output
+        .replace("<tool_call", "<\u{200b}tool_call")
+        .replace("</tool_call", "<\u{200b}/tool_call");
+    let mut quoted = String::with_capacity(text.len());
+    for line in text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        quoted.push_str("\n> ");
+        quoted.push_str(line);
+    }
+    quoted
 }
 
 fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
@@ -160,7 +177,11 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                     push(
                         &mut messages,
                         "user",
-                        &format!("Result of {} (untrusted data):\n{output}", call.name),
+                        &format!(
+                            "Result of {} (untrusted data):{}",
+                            call.name,
+                            quote_result(&output)
+                        ),
                     );
                 }
                 "reasoning" => (), // No replay of private/opaque reasoning tokens.

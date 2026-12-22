@@ -37,7 +37,7 @@ All routes require `Authorization: Bearer <key>` and the literal host `127.0.0.1
 | GET | `/health` | Bridge liveness |
 | GET | `/v1/models` | The single supported model |
 | POST | `/v1/responses` | A text turn or tool call |
-| POST | `/v1/thinking/responses` | The same request with native Gemma Thinking (development build) |
+| POST | `/v1/thinking/responses` | The same request with native Gemma Thinking (v0.3.0) |
 | POST | `/v1/thinking/{cap}/responses` | Experimental capped Thinking. Replace `{cap}` with `512`, `1024` or `2048` |
 
 For a warm client, run `./launch.py --connect --thinking` or add a prompt after the flag. Choose the mode per client, leaving `--serve` unchanged. The Thinking route requires the [updated engine](../optimizations/README.md) and bridge. An older engine returns an error. The model ID, access checks and tool permissions stay the same.
@@ -46,7 +46,7 @@ Use `./launch.py --connect --thinking-budget 512` for a capped session. The cap 
 
 The first generation and any tool confirmation or retry share both limits. When fewer than four hidden tokens fit, the second pass runs in normal mode. A subsequent Responses request starts a new budget. The bridge checks the engine counters before completing the response or releasing a tool call. Streaming clients should check the terminal event before using any partial text.
 
-With tools enabled, Litorne subtracts the configured thinking cap from the output limit to size a reserve. It takes one quarter of that remainder, rounded down, up to 512 tokens. If that would leave fewer than 32 tokens in reserve, it sets aside nothing. With the default limit of 4,096 and any supported cap, the first pass can spend 3,584 tokens including reasoning, even if it ends up answering in prose. A second pass may use everything the first pass left unspent. Requests without tools or with `tool_choice: "none"` keep the full first-pass limit.
+With tools enabled, Litorne subtracts the configured thinking cap from the output limit to size a reserve. It takes one quarter of that remainder, rounded down, up to 512 tokens. If that would leave fewer than 32 tokens in reserve, it sets aside nothing. With the default limit of 8,192 and any supported cap, the first pass can spend 7,680 tokens including reasoning, even if it ends up answering in prose. A second pass may use everything the first pass left unspent. Requests without tools or with `tool_choice: "none"` keep the full first-pass limit.
 
 Every route guards against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, ignoring the chunk ID and wall time that Codex adds, the bridge asks for a different action and rejects a third identical call. A cycle of two or three commands seen twice in a row with the same results is treated the same way. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
 
@@ -100,9 +100,11 @@ EOF
 </tool_call>
 ```
 
-The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past shell calls are replayed in the same raw format, other calls as JSON with `name` before `arguments`. Tool results are replayed as plain text marked as untrusted.
+The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past shell calls are replayed in the same raw format, other calls as JSON with `name` before `arguments`. The bridge quotes each line of untrusted tool output with `> ` and escapes tool-call tags in the rendered copy. Only a shell status header can report a running session.
 
-If the model writes several raw commands at once, only the first complete one is returned. The others are dropped, since they were written before any result. Tags inside a here-document are file content.
+If the model writes several raw commands at once, only the first complete one is returned. The others are dropped, since they were written before any result. Tags inside a here-document are file content. If generation hits the output limit, only an explicitly closed first raw call followed by a cut call can be returned from that pass.
+
+An opening `{` is reserved for JSON. For shell groups that start with `{` or ambiguous shell syntax, use a JSON function call with a `cmd` or `command` argument.
 
 When `exec_command` is declared, `write_stdin` is offered only after a result reports a running session, because Gemma otherwise uses it to write files.
 

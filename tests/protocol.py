@@ -627,6 +627,8 @@ class TestBridge(LocalBridge):
             "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
         first = "<tool_call>\npwd\n</tool_call>"
         for reply, reason, status in [(first + "\n<tool_call>\nls", "length", 200),
+                                      ("<tool_call>\npwd\n<tool_call>\nls", "length", 502),
+                                      ("<tool_call>\ncat <<EOF\n</tool_call>\n<tool_call>\nls", "length", 502),
                                       (first, "length", 502), (first[:-1], "length", 502)]:
             with self.subTest(reply=reply):
                 self.mock.reply, self.mock.finish = reply, reason

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const OPEN: &str = "<tool_call>";
 pub const CLOSE: &str = "</tool_call>";
@@ -93,43 +93,92 @@ fn escape_controls(raw: &str) -> String {
     fixed
 }
 
-// True while a here-document still waits for its closing line.
-fn here_document_open(command: &str) -> bool {
-    let mut end: Option<&str> = None;
-    for line in command.lines() {
-        if let Some(word) = end {
-            if line.trim_start_matches('\t') == word {
-                end = None;
+// Skip quoted text and here-strings when looking for here-document operators.
+fn here_documents(line: &str, documents: &mut VecDeque<(String, bool)>) -> Option<()> {
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let at = line.len() - rest.len();
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '#' if at == 0 || line[..at].ends_with(char::is_whitespace) => break,
+            '(' if rest.starts_with('(') => rest = rest.split_once("))")?.1,
+            '\'' | '"' => rest = rest.split_once(c)?.1,
+            '\\' => rest = &rest[rest.chars().next()?.len_utf8()..],
+            '<' if rest.starts_with("<<") => rest = &rest[2..],
+            '<' if rest.starts_with('<') => {
+                rest = &rest[1..];
+                let tabs = rest.starts_with('-');
+                rest = rest.strip_prefix('-').unwrap_or(rest).trim_start();
+                let mut word = String::new();
+                while let Some(c) = rest.chars().next() {
+                    if c.is_whitespace() || ";|&<>()".contains(c) {
+                        break;
+                    }
+                    rest = &rest[c.len_utf8()..];
+                    match c {
+                        '\'' | '"' => {
+                            let (quoted, after) = rest.split_once(c)?;
+                            word.push_str(quoted);
+                            rest = after;
+                        }
+                        '\\' => {
+                            let escaped = rest.chars().next()?;
+                            word.push(escaped);
+                            rest = &rest[escaped.len_utf8()..];
+                        }
+                        _ => word.push(c),
+                    }
+                }
+                documents.push_back((word, tabs));
             }
-        } else if let Some((_, rest)) = line.split_once("<<") {
-            let rest = rest.trim_start_matches(['-', ' ', '\'', '"', '\\']);
-            let size = rest
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(rest.len());
-            end = Some(&rest[..size]).filter(|word| !word.is_empty());
+            _ => (),
         }
     }
-    end.is_some()
+    Some(())
 }
 
-// Gemma sometimes writes its next calls too, before any result. Keep the first one.
-// A tag inside a here-document is file content, never a boundary.
+// Scan once, consuming here-documents in declaration order. Only <<- strips tabs.
+// A closing tag may directly follow the final delimiter, as in EOF</tool_call>.
 fn first_command(body: &str) -> Option<&str> {
-    for (at, _) in body.match_indices(OPEN) {
-        let head = &body[..at];
-        if !head.ends_with('\n') && !head.ends_with(CLOSE) {
+    let mut documents = VecDeque::<(String, bool)>::new();
+    let mut offset = 0;
+    for chunk in body.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let start = offset;
+        offset += chunk.len();
+        if let Some((word, tabs)) = documents.front() {
+            let text = if *tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if text == word {
+                documents.pop_front();
+                continue;
+            }
+            if documents.len() == 1
+                && offset == body.len()
+                && text.strip_suffix(CLOSE) == Some(word.as_str())
+            {
+                return Some(&body[..offset - CLOSE.len()]);
+            }
             continue;
         }
-        let head = head.trim_end();
-        let head = head.strip_suffix(CLOSE).unwrap_or(head);
-        if !here_document_open(head) {
-            let stray = head
-                .match_indices(CLOSE)
-                .any(|(at, _)| !here_document_open(&head[..at]));
-            return Some(head).filter(|_| !stray);
+        // Keep the existing shorthand for two calls only in a finished reply.
+        if line.starts_with(OPEN) {
+            return body.ends_with(CLOSE).then_some(&body[..start]);
+        }
+        let code = line.split_once(CLOSE).map_or(line, |(left, _)| left);
+        if code.contains("<<") {
+            here_documents(code, &mut documents)?;
+        }
+        if code.len() != line.len() && documents.is_empty() {
+            let end = start + code.len();
+            let next = body[end + CLOSE.len()..].trim_start();
+            return (next.is_empty() || next.starts_with(OPEN)).then_some(&body[..end]);
         }
     }
-    body.trim_end().strip_suffix(CLOSE)
+    None
 }
 
 fn name_ok(name: &str) -> bool {
@@ -140,15 +189,40 @@ fn name_ok(name: &str) -> bool {
 }
 
 fn terminal_started(req: &Value) -> bool {
-    req["input"].as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            item["name"] == "write_stdin"
-                || item["type"] == "function_call_output"
-                    && item["output"]
-                        .to_string()
-                        .contains("running with session ID ")
-        })
-    })
+    let mut shells = BTreeSet::new();
+    for item in req["input"].as_array().into_iter().flatten() {
+        let Some(id) = item["call_id"].as_str() else {
+            continue;
+        };
+        if item["type"] == "function_call" {
+            if item["name"] == "write_stdin" {
+                return true;
+            }
+            if matches!(
+                item["name"].as_str(),
+                Some("exec_command" | "shell_command" | "shell")
+            ) {
+                shells.insert(id);
+            }
+        } else if item["type"] == "function_call_output"
+            && shells.remove(id)
+            && let Some(output) = item["output"].as_str()
+        {
+            // Only the Codex status header can announce a session, never stdout.
+            let mut lines = output.lines().peekable();
+            for label in ["Chunk ID: ", "Wall time: "] {
+                lines.next_if(|line| line.starts_with(label));
+            }
+            if lines
+                .next()
+                .and_then(|line| line.strip_prefix("Process running with session ID "))
+                .is_some_and(|id| id.parse::<u64>().is_ok())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Tools {
@@ -219,13 +293,19 @@ impl Tools {
         !self.enabled.is_empty()
     }
 
-    // The Codex tool that takes a raw command, with the name of its argument.
-    fn shell(&self) -> Option<(&'static str, &'static str)> {
+    fn shells(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
         [("exec_command", "cmd"), ("shell_command", "command")]
             .into_iter()
-            .find(|(name, _)| {
-                self.enabled.contains(*name) && self.specs[*name]["type"] == "function"
+            .filter(|(name, _)| {
+                self.specs
+                    .get(*name)
+                    .is_some_and(|spec| spec["type"] == "function")
             })
+    }
+
+    // The Codex tool that takes a raw command, with the name of its argument.
+    fn shell(&self) -> Option<(&'static str, &'static str)> {
+        self.shells().find(|(name, _)| self.enabled.contains(*name))
     }
 
     // Gemma falls back to JSON after a refusal unless the retry names the raw format.
@@ -315,10 +395,11 @@ impl Tools {
         const INCOMPLETE: CallError =
             Malformed("Incomplete tool call. Close it with </tool_call>.");
         const MULTIPLE: CallError = Malformed("Multiple tool calls. Choose just one next action.");
-        if let Some((name, key)) = self.shell()
-            && let Some(body) = raw.trim().strip_prefix(OPEN)
+        if let Some(body) = raw.trim().strip_prefix(OPEN)
             && !body.trim_start().starts_with('{')
+            && self.shells().next().is_some()
         {
+            let (name, key) = self.shell().ok_or(CallError::Blocked("Disabled tool"))?;
             let body = first_command(body).ok_or(INCOMPLETE)?;
             let command = body.trim();
             let command = command
