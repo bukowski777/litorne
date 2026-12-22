@@ -28,6 +28,16 @@ SB = "/usr/bin/sandbox-exec"
 BASE = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LANG": "fr_FR.UTF-8"}
 
 
+def tool_path():
+    """Skip the xcrun shims: they need a writable cache and take seconds in the command sandbox."""
+    try:
+        root = subprocess.check_output(["/usr/bin/xcode-select", "-p"], env=BASE, text=True,
+                                       stderr=subprocess.DEVNULL, timeout=5).strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return BASE["PATH"]
+    return f"{root}/usr/bin:{BASE['PATH']}" if Path(root).is_absolute() else BASE["PATH"]
+
+
 def provider_base_url(thinking, budget=None):
     suffix = "/thinking" if thinking else ""
     if budget is not None:
@@ -163,7 +173,7 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
     home = client_home(stack, session, workspace_write)
     (home / "codex").mkdir(mode=0o700)
     (home / "tmp").mkdir(mode=0o700)
-    env = {**BASE, API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
+    env = {**BASE, "PATH": tool_path(), API_KEY: key, "CODEX_HOME": str(home / "codex"), "HOME": str(home),
            "CFFIXED_USER_HOME": str(home), "TMPDIR": str(home / "tmp") + "/",
            "TERM": os.environ.get("TERM", "xterm-256color")}
     # Codex applies its own macOS sandbox to commands. Seatbelt cannot nest.
@@ -185,18 +195,26 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         '"**/.aws"="deny","**/.codex"="deny",'
         # A glob matching the directory alone does not cover every descendant.
         '"**/.ssh/**"="deny","**/.aws/**"="deny","**/.codex/**"="deny",'
-        '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}}'
+        '"*/**/.git/**"="deny","*/**/.agents/**"="deny"}'
+        + (f',{json.dumps(str(home / "scratch"))}="write"' if workspace_write else "") + "}"
     )
+    settings = []
+    if workspace_write:
+        # zsh stores here-documents in a file. Other temporary directories stay read-only.
+        (home / "scratch").mkdir(mode=0o700)
+        settings += ["shell_environment_policy.set={TMPPREFIX=" + json.dumps(str(home / "scratch/zsh"))
+                     + ",TMPDIR=" + json.dumps(str(home / "scratch")) + "}"]
     for feature in ["apps", "plugins", "hooks", "goals", "multi_agent", "view_image", "shell_snapshot"]:
         cmd += ["--disable", feature]
     for config in [
+        *settings,
         f'default_permissions="{profile}"',
         f"permissions.{profile}.filesystem=" + filesystem,
         f"permissions.{profile}.network.enabled=false",
         'approval_policy="never"', "skills.include_instructions=false",
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
-        'shell_environment_policy.inherit="core"',
+        'shell_environment_policy.inherit="core"', "allow_login_shell=false",
         'shell_environment_policy.exclude=["LITORNE_API_KEY","ANE_FIELDFARE_API_KEY"]',
         "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
