@@ -150,7 +150,9 @@ class Profile(unittest.TestCase):
             home.mkdir()
             copy, outside = home / "AGENTS.md", work.parent / "private.md"
             outside.write_text("private")
-            with patch.object(launch.Path, "cwd", return_value=work):
+            previous = Path.cwd()
+            os.chdir(work)
+            try:
                 launch.project_rules(home)
                 self.assertFalse(copy.exists())
                 (work / "AGENTS.md").symlink_to(outside)
@@ -164,6 +166,12 @@ class Profile(unittest.TestCase):
                 (work / "AGENTS.override.md").write_text("é" * 20000)
                 launch.project_rules(home)
                 self.assertEqual(copy.read_text(encoding="utf-8"), "é" * 16384)
+                (work / "AGENTS.override.md").unlink()
+                (work / "AGENTS.override.md").symlink_to("AGENTS.override.md")
+                launch.project_rules(home)
+                self.assertEqual(copy.read_text(encoding="utf-8"), "shared é")
+            finally:
+                os.chdir(previous)
 
     def test_isolated_mcp_settings(self):
         for prompt in [None, "one turn"]:

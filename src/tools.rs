@@ -534,9 +534,10 @@ impl Tools {
         args["command"].as_str()?.lines().find_map(|line| {
             let file = written(line)?;
             let name = file.rsplit('/').next()?.trim_matches(['"', '\'']);
-            // `test_main.py` is not `main.py`.
+            let path_char = |c: char| c.is_alphanumeric() || "_-.".contains(c);
             let named = self.commands.match_indices(name).any(|(at, _)| {
-                !self.commands[..at].ends_with(|c: char| c.is_alphanumeric() || "_-.".contains(c))
+                !self.commands[..at].ends_with(path_char)
+                    && !self.commands[at + name.len()..].starts_with(|c| path_char(c) || c == '/')
             });
             (self.listed.contains(name) && !named).then(|| file.to_owned())
         })

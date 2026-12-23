@@ -13,6 +13,7 @@ import resource
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,13 +189,32 @@ def project_rules(codex_home):
     """Codex skips AGENTS.md in an untrusted project. Pass a copy as the client's own instructions."""
     root = Path.cwd()
     for name in ("AGENTS.override.md", "AGENTS.md"):
-        file = (root / name).resolve()
-        # A link must not pull a private file into the prompt.
-        if file.is_file() and file.suffix == ".md" and root in file.parents:
-            with file.open("rb") as source:
-                rules = source.read(32768).decode("utf-8", "ignore")
-            (codex_home / "AGENTS.md").write_text(rules, encoding="utf-8")
-            return
+        try:
+            file = (root / name).resolve(strict=True).relative_to(root)
+            parts = [part.lower() for part in file.parts]
+            if file.suffix != ".md" or any(
+                part in {".env", ".ssh", ".aws", ".codex", ".git", ".agents"}
+                or part.startswith(".env.")
+                for part in parts
+            ):
+                continue
+            # Keep the resolved path inside the project even if a link changes during startup.
+            with ExitStack() as stack:
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW
+                directory = os.open(".", flags)
+                stack.callback(os.close, directory)
+                for parent in file.parts[:-1]:
+                    directory = os.open(parent, flags, dir_fd=directory)
+                    stack.callback(os.close, directory)
+                fd = os.open(file.name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, "rb") as source:
+                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                        continue
+                    rules = source.read(32768).decode("utf-8", "ignore")
+        except (OSError, RuntimeError, ValueError):
+            continue
+        (codex_home / "AGENTS.md").write_text(rules, encoding="utf-8")
+        return
 
 
 def read_mcp(path):

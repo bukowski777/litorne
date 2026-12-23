@@ -88,7 +88,7 @@ index 2924a70..ab467aa 100644
              for length in stride(from: maximum, through: 1, by: -1) {
                  if text.suffix(length) == stop.prefix(length) {
 diff --git a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
-index 5353d94..a840460 100644
+index 5353d94..d01d8f1 100644
 --- a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
 +++ b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
 @@ -471,6 +471,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
@@ -116,6 +116,14 @@ index 5353d94..a840460 100644
  
          let layersToRun = layerRange ?? 0..<cfg.numLayers
          let rowsBytes = t * D * MemoryLayout<Float16>.stride
+@@ -1685,6 +1689,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+             throw PrefillError.prefillCursorMismatch(
+                 "produce position \(position) exceeds maxContext \(maxContext)")
+         }
++        kv.reserve(through: position + 1)
+         let D    = UInt32(cfg.hiddenSize)
+         let FmoE = UInt32(cfg.moeIntermediateSize)
+         let eps: Float = 1e-6
 diff --git a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift b/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
 index 50fd358..e36ab81 100644
 --- a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
@@ -283,10 +291,10 @@ index 8dbff61..2c88afd 100644
      let ctx = try MetalContext()
      let tok = try await GFTokenizer.load()
 diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
-index 7f554ea..83e0f72 100644
+index 7f554ea..1429c49 100644
 --- a/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
 +++ b/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
-@@ -74,6 +74,20 @@ import Metal
+@@ -74,6 +74,24 @@ import Metal
          #expect(kv.vSlot(layer: 5, position: 1028).offset == 1028 * 2048)
      }
  
@@ -302,6 +310,10 @@ index 7f554ea..83e0f72 100644
 +        kv.rewind(to: 2100 - kv.maxRewindTokens)
 +        kv.reset()
 +        #expect(kv.highWaterPosition == 0)
++        kv.advance(by: kv.maxRewindTokens)
++        kv.reserve(through: kv.position + 1)
++        #expect(kv.position == kv.maxRewindTokens)
++        #expect(kv.highWaterPosition - kv.maxRewindTokens == 1)
 +    }
 +
      @Test func cursorAdvancesAndResets() throws {

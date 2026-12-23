@@ -739,6 +739,8 @@ class TestBridge(LocalBridge):
             self.assertIn("The answer was cut", json.loads(raw)["error"]["message"])
         self.mock.replies = ["Run this:\n```sh\nls\n```"]
         self.assertEqual(self.response(tools=[SHELL], input=history)["status"], "completed")
+        self.mock.replies = ["The existing file already has the requested behavior.\n"]
+        self.assertEqual(self.response(tools=[SHELL], input=history)["status"], "completed")
         # Another incomplete call keeps its own hint.
         self.mock.received, self.mock.replies = [], ["<tool_call>\ngrep -n price a.py", SHELL_CALL]
         self.response(tools=[SHELL], input=history)
@@ -770,6 +772,9 @@ class TestBridge(LocalBridge):
                                     ([listing, (write("notes.md", "Run main.py"), "Run main.py\n")], "main.py", 1),
                                     # Neither is reading a file whose name ends the same way.
                                     ([("ls", "main.py\ntest_main.py\n"), ("cat test_main.py", "import main\n")], "main.py", 1),
+                                    ([listing, ("cat 'main.py.bak'", "import main\n")], "main.py", 1),
+                                    ([listing, ("cat main.py", "Process exited with code 1\nOutput:\ncat: unable to read file\n")], "main.py", 1),
+                                    ([listing, ("cat './main.py'", "pass\n")], "main.py", 0),
                                     ([("ls", "main.py\n"), ("cat ./main.py", "pass\n")], "main.py", 0),
                                     ([listing], "new.py", 0), ([], "main.py", 0), ([("cat a.md", "See main.py\n")], "main.py", 0),
                                     ([("cat main.py", "pass\n"), listing], "main.py", 0), ([listing, (write("main.py"), "pass\n")], "main.py", 0),

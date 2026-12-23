@@ -44,7 +44,7 @@ fn push(messages: &mut Vec<Value>, role: &str, content: &str) {
 }
 
 // Codex heads each shell result with a random chunk ID and its duration.
-fn stable(output: &str) -> String {
+fn stable(output: &str) -> &str {
     let mut body = output;
     for label in ["Chunk ID: ", "Wall time: "] {
         if body.starts_with(label)
@@ -53,7 +53,7 @@ fn stable(output: &str) -> String {
             body = rest;
         }
     }
-    body.to_owned()
+    body
 }
 
 // Quote every line so file content cannot introduce a new message or retry hint.
@@ -342,7 +342,7 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                     if pending.is_empty()
                         && let Some(key) = call.repeat_key()
                     {
-                        runs.push((key, stable(&output)));
+                        runs.push((key, stable(&output).to_owned()));
                         // One command, or a cycle of two or three, seen twice in a row
                         // with the same results.
                         let count = runs.len();
@@ -357,7 +357,13 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                     }
                     let mut advice = String::new();
                     if let Some(command) = command {
-                        tools.learn(&command, &output);
+                        let exit = stable(&output)
+                            .lines()
+                            .next()
+                            .and_then(|line| line.strip_prefix("Process exited with code "));
+                        if exit.is_none_or(|status| status == "0") {
+                            tools.learn(&command, &output);
+                        }
                         let past = messages.iter().filter_map(|m| m["content"].as_str());
                         let start = system.iter().chain(&rules).map(String::as_str);
                         let used = start.chain(past).map(tokens).sum();

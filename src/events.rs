@@ -296,11 +296,15 @@ impl Events {
         )))
     }
 
-    // The engine stopped before a command that writes a long file. A reply that ends by itself
-    // never ends with a space or inside a code block.
+    // A cut tool call may end at its opening tag. In visible prose, whitespace
+    // alone does not distinguish an interrupted code example from a normal answer.
     pub fn stopped(&self) -> bool {
         self.call.is_none()
-            && (self.text.ends_with(char::is_whitespace) || self.text.matches('`').count() % 2 == 1)
+            && (if self.started {
+                self.text.matches('`').count() % 2 == 1
+            } else {
+                self.text.ends_with(char::is_whitespace)
+            })
     }
 
     pub fn retry_format(&self) -> &'static str {
