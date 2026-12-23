@@ -7,6 +7,10 @@ use tokio::sync::mpsc::Sender;
 
 const CALL_LINE: &str = "\n<tool_call";
 const MISSING_DELIMITER: &str = "<tool_call{";
+// Gemma can repeat one passage until the output limit. A file may hold a
+// hundred equal lines, so a shorter repetition is left alone.
+const REPEAT: usize = 2400;
+pub const REPEATED: &str = "repeated";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
 
 const COUNTERS: [&str; 6] = [
@@ -81,8 +85,7 @@ impl Events {
     }
 
     pub fn record(&mut self, begin: Instant, reason: &str, timings: &Value) {
-        let mut pass =
-            json!({"ms":begin.elapsed().as_millis() as u64, "length":reason == "length"});
+        let mut pass = json!({"ms":begin.elapsed().as_millis() as u64, "length":reason == "length", "repeated":reason == REPEATED});
         for key in COUNTERS {
             if timings[key].is_number() {
                 pass[key] = timings[key].clone();
@@ -185,6 +188,24 @@ impl Events {
             }
         }
         self.flush_to(end).await
+    }
+
+    // Four copies or more of one passage fill the end of the reply: stop reading it.
+    // shortcut: the engine sends its counts last, so these are estimates. No recorded loop
+    // had more than one token per two bytes. Exact counts need an engine that stops by itself.
+    pub fn repeated(&self) -> Option<(String, Value, Value)> {
+        let text = self.text.as_bytes();
+        let last = text.len().saturating_sub(REPEAT);
+        let copied = |by: usize| text[last..] == text[last - by..text.len() - by];
+        if !(1..=last.min(REPEAT / 3)).any(copied) {
+            return None;
+        }
+        let n = text.len() / 2;
+        Some((
+            REPEATED.to_owned(),
+            json!({"prompt_tokens":0, "completion_tokens":n}),
+            json!({"predicted_n":n, "predicted_per_second":0.0}),
+        ))
     }
 
     async fn flush_to(&mut self, end: usize) -> Check<()> {
@@ -326,11 +347,11 @@ impl Events {
         if reason == "length" {
             return Err("Tool retry reached the output limit. Try smaller chunks.");
         }
-        if reason != "stop" {
+        if reason != "stop" && reason != REPEATED {
             return Err(UNCONFIRMED);
         }
         if let Retry::Answer(problem) = request {
-            if !retry.started || retry.text.contains("tool_call>") {
+            if !retry.started || reason == REPEATED || retry.text.contains("tool_call>") {
                 return Err(problem);
             }
             self.retry_counts = Some(Self::read_counts(usage, timings)?);
@@ -356,7 +377,13 @@ impl Events {
             }
             None
         } else {
-            let call = self.tools.parse(&retry.text)?;
+            let call = self.tools.parse(&retry.text).map_err(|problem| {
+                if reason == REPEATED {
+                    "Gemma kept repeating itself. Ask again in other words."
+                } else {
+                    problem.into()
+                }
+            })?;
             if let Retry::Confirm(expected) = request
                 && call != expected
             {
@@ -489,6 +516,13 @@ impl Events {
             // Refuse a cut call. A complete one followed by another cut call is safe.
             "length" => self.call.is_none() || self.text.trim_end().ends_with(CLOSE),
             "stop" => false,
+            REPEATED => {
+                if self.call.is_none() {
+                    self.delta("\n\nLitorne stopped this reply: Gemma was repeating itself.")
+                        .await?;
+                }
+                false
+            }
             _ => return Err("Unexpected termination"),
         };
         let status = if incomplete {

@@ -59,7 +59,7 @@ Each v0.4.0 task had 150 s, as in v0.3.0, and two of them were stopped at that l
 
 The last two fixes came from three of the control tasks: a file replaced without being read, and a loop that ended without an answer. These tasks are therefore no longer an independent control. Before the fixes, earlier builds of v0.5.0 had passed 49 of 60 over six passes, about the same rate as v0.4.0.
 
-The final build also corrects three details found in review. They change no decision on the 989 file writes recorded during our tests. One more pass with this build gave 22 of 24 tasks in 234 s and 10 of 10 control tasks. One failure is still open: after a correct answer, Gemma repeated the same command until the output limit.
+The final build also corrects three details found in review. They change no decision on the 989 file writes recorded during our tests. One more pass with this build gave 22 of 24 tasks in 234 s and 10 of 10 control tasks. One failure was still open: after a correct answer, Gemma repeated the same command until the output limit. The bridge now [stops such a reply](api.md#repeated-text).
 
 Nineteen more requests use one file of 37 to 83 KB, too long for a single reply: count lines in a log, change one function, replace a README with a short one. In one pass, v0.4.0 passed 2 of 19 and v0.5.0 passed 15. We stopped v0.4.0 after 150 s per request, or 600 s for the first six. No v0.5.0 request took more than 106 s. Ten of them helped us choose how v0.5.0 handles long files, so this is not a control.
 

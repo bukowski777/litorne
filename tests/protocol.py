@@ -2,6 +2,7 @@
 
 import http.client
 import http.server
+import itertools
 import json
 import os
 from pathlib import Path
@@ -51,7 +52,11 @@ class Local(http.server.BaseHTTPRequestHandler):
             return
         for chunk in chunks:
             item = {"choices": [{"delta": {"content": chunk}}]}
-            self.wfile.write(("data: " + json.dumps(item, ensure_ascii=False) + "\r\n\r\n").encode())
+            try:
+                self.wfile.write(("data: " + json.dumps(item, ensure_ascii=False) + "\r\n\r\n").encode())
+            except ConnectionError:
+                backend.left += 1
+                return
         timings = {"predicted_n": usage["completion_tokens"], "predicted_per_second": 80.0}
         if backend.reasoning is not None:
             value = (backend.reasoning if isinstance(backend.reasoning, int) else
@@ -117,6 +122,7 @@ class LocalBridge(unittest.TestCase):
         self.mock.replies, self.mock.chunks, self.mock.usages = None, None, None
         self.mock.reasoning = None
         self.mock.forced = None
+        self.mock.left = 0
 
 
 class TestBridge(LocalBridge):
@@ -681,7 +687,7 @@ class TestBridge(LocalBridge):
             with self.subTest(total=total):
                 first = total - reserve
                 self.mock.received = []
-                self.mock.chunks = [['<tool_call>{"name":"edit","input":"private fragment' + ' data' * (first - 20)],
+                self.mock.chunks = [['<tool_call>{"name":"edit","input":"private fragment' + "".join(f" {n}" for n in range(first - 20))],
                                     ['<tool_call>{"name":"edit","input":"first chunk"}</tool_call>']]
                 self.mock.finish = ["length", "stop"]
                 self.mock.usages = [{"prompt_tokens": 9, "completion_tokens": n, "total_tokens": 9 + n}
@@ -819,6 +825,59 @@ class TestBridge(LocalBridge):
                 if status == 200:
                     [call] = json.loads(raw)["output"]
                     self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+
+    def test_a_reply_that_repeats_itself_is_cut_early(self):
+        note = "Litorne stopped this reply: Gemma was repeating itself."
+        quoted = {"input": "What is <tool_call>?"}
+        for start, again, options, hint, kinds in [
+                # Inside a command: ask for another one.
+                ("<tool_call>\ngrep -n rate a.py", " | grep -v paca | grep -v oise", {}, "kept adding the same text", ["function_call"]),
+                # The same call after some text: confirm it once.
+                ("Fixed.\n", "\n" + SHELL_CALL, {}, "Check the requested task again", ["message", "function_call"]),
+                # The same call alone: run the first one.
+                ("", SHELL_CALL + "\n", quoted, None, ["function_call"]),
+                ("The bee ", "goes to the hive and ", {}, None, ["message"])]:
+            with self.subTest(again=again):
+                self.mock.received, self.mock.left = [], 0
+                self.mock.chunks = [itertools.chain([start], itertools.repeat(again)), [SHELL_CALL]]
+                result = self.response(tools=[SHELL], **options)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual([o["type"] for o in result["output"]], kinds)
+                for item in result["output"]:
+                    if item["type"] == "function_call":
+                        self.assertEqual(json.loads(item["arguments"]), {"cmd": "pwd"})
+                    else:
+                        self.assertEqual(note in item["content"][0]["text"], hint is None)
+                for _ in range(100):
+                    if self.mock.left:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(self.mock.left, 1, "the engine must see the client leave")
+                sent = [r[2] for r in self.mock.received]
+                self.assertEqual(len(sent), 1 + (hint is not None))
+                if hint:
+                    self.assertIn(hint, sent[1]["messages"][-1]["content"])
+                    # The first reply was short. The second one keeps room for a real command.
+                    self.assertGreater(sent[1]["max_tokens"], 4096)
+        # A second loop ends the turn, unless its first call is complete.
+        for again, status in [(" | grep -v paca", 502), ("\n</tool_call>\n<tool_call>\npwd", 200)]:
+            self.mock.received = []
+            self.mock.chunks = [itertools.chain(["<tool_call>\nls"], itertools.repeat(" | sort")),
+                                itertools.chain(["<tool_call>\npwd"], itertools.repeat(again))]
+            code, raw = request(body(tools=[SHELL]))
+            self.assertEqual(code, status, raw[:200])
+            self.assertEqual("kept repeating itself" in raw, status == 502)
+
+    def test_equal_lines_and_thinking_are_not_cut(self):
+        lines = "tee zeros.csv <<'EOF'\n" + "0,0,0,0\n" * 290 + "EOF"
+        self.mock.chunks = [[f"<tool_call>\n{lines}\n</tool_call>"]]
+        [call] = self.response(tools=[SHELL])["output"]
+        self.assertEqual(json.loads(call["arguments"]), {"cmd": lines})
+        # Its budget needs counts that only a complete reply has.
+        self.mock.chunks, self.mock.reasoning = [["again and "] * 400], 1
+        code, raw = request(body(), path="/v1/thinking/responses")
+        self.assertEqual(code, 200, raw[:200])
+        self.assertEqual(json.loads(raw)["output"][0]["content"][0]["text"], "again and " * 400)
 
     def test_second_truncation_stops_without_a_partial_call(self):
         self.mock.replies = [CALL[:30], CALL[:20]]
