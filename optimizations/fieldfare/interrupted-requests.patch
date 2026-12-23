@@ -1,0 +1,309 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+index cf972fd..2f1eced 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/RawCompletion.swift
+@@ -204,7 +204,7 @@ public func runRawCompletion(producer: some LogitProducer,
+     let prefillSeconds = Date().timeIntervalSince(prefillStart)
+ 
+     let decodeStart = Date()
+-    var stopMatcher = StreamingStopMatcher(stops: config.stopStrings)
++    var stopMatcher = StreamingStopMatcher(stops: config.stopStrings, afterTag: config.stopAfterTag)
+     var thoughtBudget = ThoughtBudget(limit: config.thoughtLimit, endID: tokenizer.channelEndID)
+     var generated = 0
+     var reason: StopReason = .maxTokens
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
+index e762062..61e5727 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/Sampler.swift
+@@ -11,6 +11,8 @@ public struct GenerationConfig: Sendable {
+     public var repetitionPenalty: Float = 1.0
+     public var seed: UInt64? = nil         // nil = nondeterministic
+     public var stopStrings: [String] = []
++    /// Litorne: a reply that starts with `<tag>` ends right after its first `</tag>`.
++    public var stopAfterTag: String? = nil
+     public var extraStopTokens: Set<Int32> = []
+ 
+     public init(maxNewTokens: Int = 256,
+@@ -20,6 +22,7 @@ public struct GenerationConfig: Sendable {
+                 repetitionPenalty: Float = 1.0,
+                 seed: UInt64? = nil,
+                 stopStrings: [String] = [],
++                stopAfterTag: String? = nil,
+                 extraStopTokens: Set<Int32> = []) {
+         self.maxNewTokens = maxNewTokens
+         self.temperature = temperature
+@@ -28,6 +31,7 @@ public struct GenerationConfig: Sendable {
+         self.repetitionPenalty = repetitionPenalty
+         self.seed = seed
+         self.stopStrings = stopStrings
++        self.stopAfterTag = stopAfterTag
+         self.extraStopTokens = extraStopTokens
+     }
+ 
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Generation/StreamingStopMatcher.swift b/Sources/ANEFieldfareHotpath/Runtime/Generation/StreamingStopMatcher.swift
+index 2924a70..ab467aa 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Generation/StreamingStopMatcher.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Generation/StreamingStopMatcher.swift
+@@ -2,16 +2,25 @@ import Foundation
+ 
+ public struct StreamingStopMatcher: Sendable {
+     private let stops: [String]
++    private let tag: String?
++    private var start = ""
++    private var closing: String?
+     private var pending = ""
+     public private(set) var isStopped = false
+ 
+-    public init(stops: [String]) {
++    public init(stops: [String], afterTag tag: String? = nil) {
+         self.stops = stops.filter { !$0.isEmpty }
++        self.tag = tag
+     }
+ 
+     public mutating func push(_ text: String) -> String {
+         guard !isStopped else { return "" }
+         pending += text
++        // Litorne: only a reply that starts with the tag may end where it closes.
++        if let tag, closing == nil, start.count < tag.count + 2 {
++            start = String((start + text).drop(while: \.isWhitespace))
++            if start.hasPrefix("<\(tag)>") { closing = "</\(tag)>" }
++        }
+         if let match = earliestMatch(in: pending) {
+             let output = String(pending[..<match])
+             pending = ""
+@@ -32,12 +41,13 @@ public struct StreamingStopMatcher: Sendable {
+     }
+ 
+     private func earliestMatch(in text: String) -> String.Index? {
+-        stops.compactMap { text.range(of: $0)?.lowerBound }.min()
++        let closed = closing.flatMap { text.range(of: $0)?.upperBound }
++        return (stops.map { text.range(of: $0)?.lowerBound } + [closed]).compactMap { $0 }.min()
+     }
+ 
+     private func longestPossibleSuffix(in text: String) -> Int {
+         var best = 0
+-        for stop in stops {
++        for stop in stops + [closing].compactMap({ $0 }) {
+             let maximum = min(text.count, max(stop.count - 1, 0))
+             for length in stride(from: maximum, through: 1, by: -1) {
+                 if text.suffix(length) == stop.prefix(length) {
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+index 5353d94..a840460 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+@@ -471,6 +471,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+         let eps: Float = 1e-6
+         let routeCount = t * topK
+         prefillChunkState.markDirty(startPosition: startPosition, tokenCount: t)
++        kv.reserve(through: startPosition + t)
+         let traceBlock = GPUTrace.begin()
+         defer {
+             GPUTrace.end("verify \(t)", since: traceBlock)
+@@ -1256,6 +1257,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+                     let fetchStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                     while landedThrough < tileIndex {
+                         guard let landedTile = try await arrivals.next() else {
++                            // Litorne: a cancelled task ends the stream early. No tile is missing.
++                            try Task.checkCancellation()
+                             throw ModelError.indexCorrupt(detail: "routed tile \(tileIndex) was never read")
+                         }
+                         landedThrough = landedTile
+@@ -1388,6 +1391,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+         }
+ 
+         prefillChunkState.markDirty(startPosition: startPosition, tokenCount: tokens.count)
++        kv.reserve(through: startPosition + tokens.count)
+ 
+         let layersToRun = layerRange ?? 0..<cfg.numLayers
+         let rowsBytes = t * D * MemoryLayout<Float16>.stride
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift b/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
+index 50fd358..e36ab81 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
+@@ -122,6 +122,10 @@ public final class KVCacheManager {
+         highWaterPosition = max(highWaterPosition, position)
+     }
+ 
++    /// Litorne: counts rows below `end` as overwritten before their step runs. An
++    /// interrupted step never advances the cursor, yet may have wrapped the rings.
++    public func reserve(through end: Int) { highWaterPosition = max(highWaterPosition, end) }
++
+     /// Maximum safe rewind before a reused SWA ring slot could become visible.
+     public var maxRewindTokens: Int {
+         var slack = maxContext
+diff --git a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+index 2afb71b..6a9fd59 100644
+--- a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+@@ -46,11 +46,15 @@ public struct CompletionParameters: Sendable, Equatable {
+     public var maxTokens: Int?
+     public var sampling: SamplingParameters
+     public var stop: [String]
++    /// Litorne: see `GenerationConfig.stopAfterTag`.
++    public var stopAfterTag: String?
+ 
+-    public init(maxTokens: Int?, sampling: SamplingParameters, stop: [String]) {
++    public init(maxTokens: Int?, sampling: SamplingParameters, stop: [String],
++                stopAfterTag: String? = nil) {
+         self.maxTokens = maxTokens
+         self.sampling = sampling
+         self.stop = stop
++        self.stopAfterTag = stopAfterTag
+     }
+ 
+     /// The loop's configuration for `promptTokens` prompt tokens in a
+@@ -66,6 +70,7 @@ public struct CompletionParameters: Sendable, Equatable {
+             repetitionPenalty: sampling.repetitionPenalty,
+             seed: sampling.seed,
+             stopStrings: stop,
++            stopAfterTag: stopAfterTag,
+             extraStopTokens: [])
+     }
+ }
+diff --git a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+index c6eeb26..93fcc55 100644
+--- a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+@@ -39,10 +39,10 @@ public final class ModelEngine: CompletionEngine {
+     private let runner: RealForwardRunner
+     private let scratch: RawCompletionScratch
+     private let drafter: DFlashDrafter?
+-    /// The tokens in the runner's KV cache after the last request that
+-    /// completed, and the decode path that wrote them; nil after a failed or
+-    /// cancelled request, whose cache state is unknown. Requests run one at a
+-    /// time, so this is never read and written concurrently.
++    /// The tokens in the runner's KV cache after the last request, and the
++    /// decode path that wrote them; nil after a failed request, whose cache
++    /// state is unknown. Requests run one at a time, so this is never read and
++    /// written concurrently.
+     private var cached: (tokens: [Int32], path: String)?
+ 
+     public var hasDrafter: Bool { drafter != nil }
+@@ -109,16 +109,28 @@ public final class ModelEngine: CompletionEngine {
+             reuse = min(zip(cached.tokens, promptIDs).prefix { $0.0 == $0.1 }.count, promptIDs.count - 1)
+         }
+         cached = nil
+-        let result = try await runRawCompletion(
+-            producer: producer,
+-            tokenizer: tokenizer,
+-            promptIds: promptIDs,
+-            config: config,
+-            context: context,
+-            scratch: scratch,
+-            prefillConfig: prefill,
+-            reusingPrefix: reuse,
+-            onProgress: onProgress)
++        var promptRead = false
++        let result: RawDecodeResult
++        do {
++            result = try await runRawCompletion(
++                producer: producer,
++                tokenizer: tokenizer,
++                promptIds: promptIDs,
++                config: config,
++                context: context,
++                scratch: scratch,
++                prefillConfig: prefill,
++                reusingPrefix: reuse,
++                onProgress: { progress in
++                    if case .prefill(let done, let total) = progress { promptRead = done == total }
++                    onProgress(progress)
++                })
++        } catch let error as CancellationError {
++            // Litorne: the client left. The interrupted step wrote after these
++            // tokens only, and `canReuse` refuses them if it wrapped the rings.
++            cached = (Array(promptIDs.prefix(promptRead ? promptIDs.count : reuse)), path)
++            throw error
++        }
+         if result.kvBackedTokenIDs.count == result.kvPosition {
+             cached = (result.kvBackedTokenIDs, path)
+         }
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIRequests.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIRequests.swift
+index 50a3ec9..4e48e0a 100644
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIRequests.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIRequests.swift
+@@ -70,6 +70,7 @@ private struct CommonFields: Decodable {
+     let topK: Int?
+     let repetitionPenalty: Double?
+     let stop: StopField?
++    let stopAfterTag: String?
+     let seed: Int64?
+     let n: Int?
+     let logprobs: LogprobsField?
+@@ -290,7 +291,8 @@ public enum OpenAIRequestDecoder {
+                     topP: topP,
+                     repetitionPenalty: repetitionPenalty,
+                     seed: common.seed.map { UInt64(bitPattern: $0) }),
+-                stop: stop),
++                stop: stop,
++                stopAfterTag: common.stopAfterTag),
+             stream: stream,
+             includeUsage: stream && (common.streamOptions?.includeUsage ?? false))
+     }
+diff --git a/Tests/ANEFieldfareServerTests/OpenAIRequestTests.swift b/Tests/ANEFieldfareServerTests/OpenAIRequestTests.swift
+index d365f50..65b1a43 100644
+--- a/Tests/ANEFieldfareServerTests/OpenAIRequestTests.swift
++++ b/Tests/ANEFieldfareServerTests/OpenAIRequestTests.swift
+@@ -26,7 +26,7 @@ import ANEFieldfareHotpath
+         let request = try chat("""
+         {"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true},
+          "max_tokens":10,"max_completion_tokens":20,"temperature":0,"top_p":0.5,"top_k":7,
+-         "repetition_penalty":1.1,"stop":"END","seed":-1,"n":1,"user":"u","logprobs":false,
++         "repetition_penalty":1.1,"stop":"END","stop_after_tag":"call","seed":-1,"n":1,"user":"u","logprobs":false,
+          "frequency_penalty":0,"presence_penalty":0,"tools":[],"response_format":{"type":"text"},
+          "unknown_field":{"nested":true}}
+         """)
+@@ -35,6 +35,7 @@ import ANEFieldfareHotpath
+         #expect(request.parameters.sampling == SamplingParameters(
+             temperature: 0, topK: 7, topP: 0.5, repetitionPenalty: 1.1, seed: UInt64.max))
+         #expect(request.parameters.stop == ["END"])
++        #expect(request.parameters.generationConfig(promptTokens: 1, maxContext: 64).stopAfterTag == "call")
+         #expect(try chat(#"{"messages":[{"role":"user","content":"Hi"}],"stop":["a","","b"]}"#).parameters.stop
+                 == ["a", "b"])
+         #expect(try chat(#"{"messages":[{"role":"user","content":"Hi"}],"stop":null,"temperature":null}"#)
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Stopping.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Stopping.swift
+index 8dbff61..2c88afd 100644
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Stopping.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/RawCompletionLoopTests+Stopping.swift
+@@ -57,6 +57,16 @@ extension RawCompletionLoopTests {
+     #expect(collected.tokens.map(\.2) == ["", "ac"])
+   }
+ 
++  @Test func litorneReplyEndsAfterItsFirstCallOnly() {
++    func read(_ pieces: [String]) -> [String] {
++      var matcher = StreamingStopMatcher(stops: [], afterTag: "call")
++      return [pieces.map { matcher.push($0) }.joined() + matcher.finish(), "\(matcher.isStopped)"]
++    }
++    #expect(read(["\n<ca", "ll>ls</ca", "ll>|\n| --"]) == ["\n<call>ls</call>", "true"])
++    #expect(read(["<call>ls</c", "at>"]) == ["<call>ls</cat>", "false"])
++    #expect(read(["Write <call>ls</call>", " like this."]) == ["Write <call>ls</call> like this.", "false"])
++  }
++
+   @Test func shouldStopEndsDecodeWithCancelledReason() async throws {
+     let ctx = try MetalContext()
+     let tok = try await GFTokenizer.load()
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
+index 7f554ea..83e0f72 100644
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/KVCache/KVCacheManagerTests.swift
+@@ -74,6 +74,20 @@ import Metal
+         #expect(kv.vSlot(layer: 5, position: 1028).offset == 1028 * 2048)
+     }
+ 
++    /// An interrupted step leaves the cursor behind the rows it overwrote.
++    @Test func litorneReservedRowsLimitRewindWithoutMovingTheCursor() throws {
++        let (_, kv) = try makeManager(maxContext: 4096)
++        kv.advance(by: 2000)
++        kv.reserve(through: 2100)
++        #expect(kv.position == 2000)
++        #expect(kv.highWaterPosition == 2100)
++        kv.advance(by: 50)
++        #expect(kv.highWaterPosition == 2100)
++        kv.rewind(to: 2100 - kv.maxRewindTokens)
++        kv.reset()
++        #expect(kv.highWaterPosition == 0)
++    }
++
+     @Test func cursorAdvancesAndResets() throws {
+         let (_, kv) = try makeManager(maxContext: 128)
+         kv.advance(by: 31)
