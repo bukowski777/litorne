@@ -22,7 +22,7 @@ Faites expliquer un projet, corriger un bug ou écrire des tests. Gemma 4 travai
   <sub>Session réelle, affichage simplifié.</sub>
 </p>
 
-**43 essais de code réussis sur 48, la moitié en moins de 4 secondes**, sur un M5 Pro de 24 Go. **78 tokens par seconde** sur un M5 de 32 Go. [Voir les mesures](docs/benchmark.md)
+**43 essais de code réussis sur 48, la moitié en moins de 4 secondes**, sur un M5 Pro de 24 Go. Sur un M5 de 32 Go, la v0.5.0 atteint un débit médian de **86,40 tokens/s sans MCP** et **75,24 tokens/s avec Alexandrie activée**. [Voir les mesures](docs/benchmark.md#v050-throughput-on-a-32-gb-m5)
 
 ## Est-ce pour vous ?
 
