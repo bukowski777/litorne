@@ -17,6 +17,7 @@ __pycache__/
 !optimizations/fieldfare/prefill.patch
 !optimizations/fieldfare/thinking.patch
 !optimizations/fieldfare/thinking-budget.patch
+!optimizations/fieldfare/interrupted-requests.patch
 .waylog/
 .codex/
 *.pem

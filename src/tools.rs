@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const OPEN: &str = "<tool_call>";
 pub const CLOSE: &str = "</tool_call>";
+pub const SHELL_RULE: &str =
+    "To run a shell command, write the raw command, without JSON or escaping:\n";
+pub const CUT: &str = "Incomplete tool call. Close it with </tool_call>.";
 pub type Check<T> = Result<T, &'static str>;
 
 // Only format errors may be sent back to the model. Never include generated
@@ -13,13 +16,16 @@ pub enum CallError {
     Malformed(&'static str),
     Unknown,
     Blocked(&'static str),
+    Repeated(&'static str),
 }
 
 impl From<CallError> for &'static str {
     fn from(error: CallError) -> Self {
         match error {
             CallError::Unknown => "Unknown tool",
-            CallError::Malformed(message) | CallError::Blocked(message) => message,
+            CallError::Malformed(message)
+            | CallError::Blocked(message)
+            | CallError::Repeated(message) => message,
         }
     }
 }
@@ -32,6 +38,11 @@ pub struct Tools {
     enabled: BTreeSet<String>,
     pub required: bool,
     pub repeated_call: Option<Value>,
+    // Files that Gemma read, but cannot write again in one reply.
+    pub long: Vec<String>,
+    // File names that a listing showed, and the other commands, which tell those already read.
+    listed: BTreeSet<String>,
+    commands: String,
 }
 
 #[derive(PartialEq)]
@@ -102,6 +113,20 @@ fn escape_controls(raw: &str) -> String {
     fixed
 }
 
+// What follows the closing quote. Only double quotes allow an escaped quote.
+fn after_quote(text: &str, quote: char) -> Option<&str> {
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == quote {
+            return Some(&text[at + 1..]);
+        }
+        if c == '\\' && quote == '"' {
+            chars.next();
+        }
+    }
+    None
+}
+
 // Skip quoted text and here-strings when looking for here-document operators.
 fn here_documents(line: &str, documents: &mut VecDeque<(String, bool)>) -> Option<()> {
     let mut rest = line;
@@ -109,9 +134,14 @@ fn here_documents(line: &str, documents: &mut VecDeque<(String, bool)>) -> Optio
         let at = line.len() - rest.len();
         rest = &rest[c.len_utf8()..];
         match c {
-            '#' if at == 0 || line[..at].ends_with(char::is_whitespace) => break,
+            // A comment ends with its line. A tag inside it is text.
+            '#' if at == 0
+                || line[..at].ends_with(|c: char| c.is_whitespace() || ";&|()".contains(c)) =>
+            {
+                rest = rest.split_once('\n')?.1;
+            }
             '(' if rest.starts_with('(') => rest = rest.split_once("))")?.1,
-            '\'' | '"' => rest = rest.split_once(c)?.1,
+            '\'' | '"' => rest = after_quote(rest, c)?,
             '\\' => rest = &rest[rest.chars().next()?.len_utf8()..],
             '<' if rest.starts_with("<<") => rest = &rest[2..],
             '<' if rest.starts_with('<') => {
@@ -146,11 +176,50 @@ fn here_documents(line: &str, documents: &mut VecDeque<(String, bool)>) -> Optio
     Some(())
 }
 
+// The file that a command replaces with a here-document.
+fn written(command: &str) -> Option<&str> {
+    let rest = command.strip_prefix("tee ");
+    let rest = rest.or_else(|| command.strip_prefix("cat > "))?;
+    Some(rest.split_once(" <<")?.0)
+}
+
+// The command without the text of its here-documents.
+pub fn without_texts(command: &str) -> String {
+    let remove = |rest: String, text: String| rest.replacen(&text, "", 1);
+    here_texts(command)
+        .into_iter()
+        .fold(command.to_owned(), remove)
+}
+
+// The text of each here-document, as the command receives it without expansion.
+pub fn here_texts(command: &str) -> Vec<String> {
+    let mut documents = VecDeque::<(String, bool)>::new();
+    let (mut texts, mut text) = (vec![], String::new());
+    for mut chunk in command.split_inclusive('\n') {
+        let Some((word, tabs)) = documents.front() else {
+            if chunk.contains("<<") && here_documents(chunk, &mut documents).is_none() {
+                break;
+            }
+            continue;
+        };
+        if *tabs {
+            chunk = chunk.trim_start_matches('\t');
+        }
+        if chunk.trim_end_matches(['\r', '\n']) == word {
+            documents.pop_front();
+            texts.push(std::mem::take(&mut text));
+        } else {
+            text.push_str(chunk);
+        }
+    }
+    texts
+}
+
 // Scan once, consuming here-documents in declaration order. Only <<- strips tabs.
 // A closing tag may directly follow the final delimiter, as in EOF</tool_call>.
 fn first_command(body: &str) -> Option<&str> {
     let mut documents = VecDeque::<(String, bool)>::new();
-    let mut offset = 0;
+    let (mut offset, mut last_document) = (0, 0);
     for chunk in body.split_inclusive('\n') {
         let line = chunk.trim_end_matches(['\r', '\n']);
         let start = offset;
@@ -163,6 +232,7 @@ fn first_command(body: &str) -> Option<&str> {
             };
             if text == word {
                 documents.pop_front();
+                last_document = offset;
                 continue;
             }
             if documents.len() == 1
@@ -177,11 +247,16 @@ fn first_command(body: &str) -> Option<&str> {
         if line.starts_with(OPEN) {
             return body.ends_with(CLOSE).then_some(&body[..start]);
         }
-        let code = line.split_once(CLOSE).map_or(line, |(left, _)| left);
+        // At the start of a line, the tag ends the call. Later, it may be quoted or commented.
+        let close = line.match_indices(CLOSE).find(|(at, _)| {
+            let code = &body[last_document..start + at];
+            line[..*at].trim().is_empty() || here_documents(code, &mut VecDeque::new()).is_some()
+        });
+        let code = close.map_or(chunk, |(at, _)| &line[..at]);
         if code.contains("<<") {
             here_documents(code, &mut documents)?;
         }
-        if code.len() != line.len() && documents.is_empty() {
+        if close.is_some() && documents.is_empty() {
             let end = start + code.len();
             let next = body[end + CLOSE.len()..].trim_start();
             return (next.is_empty() || next.starts_with(OPEN)).then_some(&body[..end]);
@@ -406,6 +481,11 @@ impl Tools {
             })
     }
 
+    // Calls are written without a JSON envelope: raw commands, and NAME{arguments}.
+    pub fn raw_shell(&self) -> bool {
+        self.shells().next().is_some()
+    }
+
     // The Codex tool that takes a raw command, with the name of its argument.
     fn shell(&self) -> Option<(&'static str, &'static str)> {
         self.shells().find(|(name, _)| self.enabled.contains(*name))
@@ -418,6 +498,49 @@ impl Tools {
         } else {
             ""
         }
+    }
+
+    // Gemma sometimes writes a long file again to change one line. The reply is then cut, or
+    // the middle that it did not see is lost. The engine stops at the first words instead.
+    pub fn stops(&self) -> Vec<String> {
+        let last = self.long.iter().rev().take(8);
+        last.flat_map(|file| [format!("tee {file} <<"), format!("cat > {file} <<")])
+            .collect()
+    }
+
+    pub fn learn(&mut self, command: &str, output: &str) {
+        let lists = ["ls", "find ", "rg --files", "git ls-files"];
+        if lists.iter().any(|list| command.starts_with(list)) {
+            // `ls -F` marks scripts and links.
+            let names = output.split_whitespace().filter_map(|path| {
+                let path = path.trim_end_matches(['*', '@']);
+                path.rsplit('/').next()
+            });
+            self.listed.extend(names.map(str::to_owned));
+            return;
+        }
+        // Naming a file inside another one is not reading it.
+        if written(command).is_some() {
+            self.commands.push_str(&without_texts(command));
+        } else {
+            self.commands.push_str(command);
+        }
+        self.commands.push('\n');
+    }
+
+    // The listed file that this call replaces although no command has named it.
+    pub fn unread(&self, call: &Call) -> Option<String> {
+        let args = call.repeat_key()?;
+        args["command"].as_str()?.lines().find_map(|line| {
+            let file = written(line)?;
+            let name = file.rsplit('/').next()?.trim_matches(['"', '\'']);
+            let path_char = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+            let named = self.commands.match_indices(name).any(|(at, _)| {
+                !self.commands[..at].ends_with(path_char)
+                    && !self.commands[at + name.len()..].starts_with(|c| path_char(c) || c == '/')
+            });
+            (self.listed.contains(name) && !named).then(|| file.to_owned())
+        })
     }
 
     pub fn declared(&self) -> bool {
@@ -486,9 +609,9 @@ impl Tools {
         // Gemma forgets to escape long commands inside JSON, so it writes them as is.
         let shell = self.shell();
         if shell.is_some() {
+            rules.push_str(SHELL_RULE);
             rules.push_str(
-                "To run a shell command, write the raw command, without JSON or escaping:\n\
-                 <tool_call>\npwd\n</tool_call>\n\
+                "<tool_call>\npwd\n</tool_call>\n\
                  To create or replace a file:\n\
                  <tool_call>\ntee notes.txt <<'EOF'\nline 1\nline 2\nEOF\n</tool_call>\n",
             );
@@ -498,11 +621,19 @@ impl Tools {
                 .iter()
                 .filter(|name| shell.is_none_or(|(shell, _)| shell != name.as_str()))
         };
-        if others().next().is_some() {
+        let has = |kind: &str| others().any(|name| self.specs[name]["type"] == kind);
+        // Next to raw commands, Gemma drops the JSON envelope even when asked to keep it.
+        let short = self.raw_shell() && has("function");
+        if short {
+            rules.push_str(
+                "To call any other function, write its name, then its arguments as JSON:\n\
+                 <tool_call>\nNAME{\"KEY\":\"VALUE\"}\n</tool_call>\n",
+            );
+        }
+        if has("custom") || has("function") && !short {
             rules.push_str("For any other call, emit only valid JSON inside these tags:\n");
         }
-        let has = |kind: &str| others().any(|name| self.specs[name]["type"] == kind);
-        if has("function") {
+        if has("function") && !short {
             rules.push_str("<tool_call>{\"name\":\"NAME\",\"arguments\":{}}</tool_call>\n");
         }
         if has("custom") {
@@ -563,7 +694,7 @@ impl Tools {
             }
         }
         rules.push_str(
-            "For file-based work, read the files before answering. A tool call must be the entire reply. \
+            "Read a file before you change it, test it or answer about it. A tool call must be the entire reply. \
              Start directly with <tool_call> and end with </tool_call>. No introduction, thought label or Markdown. \
              Only report actions confirmed by tool results. Never promise background work.",
         );
@@ -572,13 +703,35 @@ impl Tools {
 
     pub fn parse(&self, raw: &str) -> Result<Call, CallError> {
         use CallError::Malformed;
-        const INCOMPLETE: CallError =
-            Malformed("Incomplete tool call. Close it with </tool_call>.");
+        const INCOMPLETE: CallError = Malformed(CUT);
         const MULTIPLE: CallError = Malformed("Multiple tool calls. Choose just one next action.");
         if let Some(body) = raw.trim().strip_prefix(OPEN)
             && !body.trim_start().starts_with('{')
-            && self.shells().next().is_some()
+            && self.raw_shell()
         {
+            let text = body.trim_start();
+            let end = text.find(|c: char| c.is_whitespace() || c == '{' || c == '<');
+            let (name, args) = text.split_at(end.unwrap_or(text.len()));
+            // A shell would run what an MCP argument quotes. Never send it such a call.
+            if name.starts_with("mcp__")
+                || self.specs.contains_key(name) && args.trim_start().starts_with('{')
+            {
+                let args = escape_controls(args);
+                let mut values = serde_json::Deserializer::from_str(&args).into_iter::<Value>();
+                let data = values.next().ok_or(INCOMPLETE)?.map_err(|e| {
+                    if e.is_eof() {
+                        INCOMPLETE
+                    } else {
+                        Malformed("Arguments must be JSON, with double quotes around each key.")
+                    }
+                })?;
+                let next = args[values.byte_offset()..].trim_start();
+                let next = next.strip_prefix(CLOSE).ok_or(INCOMPLETE)?.trim_start();
+                if !next.is_empty() && !next.starts_with(OPEN) {
+                    return Err(Malformed("Unexpected text after </tool_call>."));
+                }
+                return self.accept(json!({"name":name, "arguments":data}));
+            }
             let (name, key) = self.shell().ok_or(CallError::Blocked("Disabled tool"))?;
             let body = first_command(body).ok_or(INCOMPLETE)?;
             let command = body.trim();
@@ -624,7 +777,7 @@ impl Tools {
 
     // Checks shared by both call formats.
     fn accept(&self, mut data: Value) -> Result<Call, CallError> {
-        use CallError::{Blocked, Malformed};
+        use CallError::{Blocked, Malformed, Repeated};
         if let Some(name) = data["name"].as_str()
             && !self.enabled.contains(name)
             && (self.specs.contains_key(name) || self.namespaces.contains_key(name))
@@ -638,7 +791,7 @@ impl Tools {
         }
         let call = self.check_call(&data)?;
         if self.repeated_call.is_some() && self.repeated_call == call.repeat_key() {
-            return Err(Blocked(if call.namespace.is_some() {
+            return Err(Repeated(if call.namespace.is_some() {
                 "Repeated MCP call blocked after two identical results"
             } else {
                 "Repeated shell call blocked after two identical results"

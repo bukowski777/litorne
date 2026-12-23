@@ -51,6 +51,8 @@ This one-time setup stops if the runtime directory already exists. Inspect the l
 
 To work in a different directory, use absolute paths for both the launcher and the backend. The folder you start from becomes the Codex workspace.
 
+Put your project rules in an `AGENTS.md` file in that folder. Litorne gives Codex a copy when the session starts, up to 32 KiB. `AGENTS.override.md` takes precedence. Litorne checks these two names in the start folder and follows links to ordinary Markdown files in the project. It skips links to protected paths or to files outside the project.
+
 The launcher reads the Apple chip name for the temporary model catalog. If it cannot identify the chip, the catalog says *Apple Silicon*. The model family, quantization and use of DFlash come from the reference profile. Edit [gemma4.json](../gemma4.json) if your setup differs. Restart Codex to reload the profile.
 
 ## Connect MCP tools
@@ -58,6 +60,8 @@ The launcher reads the Apple chip name for the temporary model catalog. If it ca
 Litorne starts with external MCP servers disabled. It does not import your usual [Codex CLI](https://github.com/openai/codex) servers or credentials.
 
 **What we tested in v0.4.0.** With Codex CLI 0.179.0, the only document server tested end to end was [OpenZIM MCP](https://github.com/cameronrye/openzim-mcp) 3.5.2 in **Alexandrie**, a local offline library. Its STDIO server used [python-libzim](https://github.com/openzim/python-libzim) 3.13.1 and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.3.0. The profile exposed eight read-only tools. We checked archive availability with `zim_health`, searched with `zim_search` and passed a result to a separate [arithmetic test server](../tests/mcp_server.py) in the same session.
+
+**What changed in v0.5.0.** Gemma now writes MCP calls in a [shorter format](api.md#mcp-functions). We checked it with the arithmetic server, a small search library and a notebook that writes. On a 32 GB M5 with the rebuilt profile, Alexandrie reported ten readable archives through `zim_health`. A full-text `zim_search` for compost across all ten indexes found Ékopédia's `A/Compost` with zero index failures.
 
 Litorne ships neither Alexandrie nor its archives. For another server, check its authentication requirements and [supported tool schemas](api.md#mcp-functions), then verify a read-only call before enabling more tools.
 
@@ -97,7 +101,7 @@ Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This
 | `./launch.py --connect` | Read-only on a running server |
 | `./launch.py --connect --workspace-write` | Write access for this client only |
 
-Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access.
+Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access. Gemma learns its access at launch, so restart the client to change it.
 
 Choose a dedicated project directory and back up your work. Write access permits deletion and overwriting. It does not grant network access to commands. See [Security](../SECURITY.md) for the protected paths and limits.
 

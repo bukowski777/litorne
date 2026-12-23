@@ -21,6 +21,7 @@ const COUNTERS: [&str; 6] = [
 pub enum Retry {
     Confirm(Call),
     Repair(String),
+    Answer(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +54,7 @@ pub struct Events {
     call: Option<Call>,
     retry_counts: Option<Counts>,
     started: bool,
-    tools: Tools,
+    pub tools: Tools,
     passes: Vec<Value>,
     retry: Option<(&'static str, Option<&'static str>)>,
 }
@@ -276,8 +277,34 @@ impl Events {
                     self.tools.enabled_names()
                 ))))
             }
-            Err(CallError::Blocked(problem)) => Err(problem),
+            // The work is often done by then. Ask for the answer instead of losing the turn.
+            Err(CallError::Repeated(problem)) if !self.tools.required => {
+                self.retry = Some(("answer", Some(problem)));
+                Ok(Some(Retry::Answer(problem)))
+            }
+            Err(CallError::Blocked(problem) | CallError::Repeated(problem)) => Err(problem),
         }
+    }
+
+    // Gemma sometimes writes over a file that it has not read, and invents its content.
+    pub fn unread(&mut self) -> Option<Retry> {
+        let file = self.tools.unread(self.call.as_ref()?)?;
+        self.call = None;
+        self.retry = Some(("repair", Some("Unread file")));
+        Some(Retry::Repair(format!(
+            "{file} already exists and you have not read it. Read it first with cat {file}, so that nothing is lost."
+        )))
+    }
+
+    // A cut tool call may end at its opening tag. In visible prose, whitespace
+    // alone does not distinguish an interrupted code example from a normal answer.
+    pub fn stopped(&self) -> bool {
+        self.call.is_none()
+            && (if self.started {
+                self.text.matches('`').count() % 2 == 1
+            } else {
+                self.text.ends_with(char::is_whitespace)
+            })
     }
 
     pub fn retry_format(&self) -> &'static str {
@@ -288,7 +315,7 @@ impl Events {
         Self::new(self.tools.clone(), None)
     }
 
-    pub fn verify(
+    pub async fn verify(
         &mut self,
         request: Retry,
         retry: Self,
@@ -301,6 +328,19 @@ impl Events {
         }
         if reason != "stop" {
             return Err(UNCONFIRMED);
+        }
+        if let Retry::Answer(problem) = request {
+            if !retry.started || retry.text.contains("tool_call>") {
+                return Err(problem);
+            }
+            self.retry_counts = Some(Self::read_counts(usage, timings)?);
+            self.text.truncate(self.sent);
+            let gap = if self.started { "\n\n" } else { "" };
+            // Gemma may overstate what it did. Say why the turn ends here.
+            let answer = retry.text.trim();
+            return self
+                .delta(&format!("{gap}{answer}\n\nLitorne stopped this turn: Gemma was repeating the same command. Check the result."))
+                .await;
         }
         let call = if retry.started {
             // A normal answer declines an optional call after visible prose.

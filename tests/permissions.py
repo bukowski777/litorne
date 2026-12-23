@@ -104,6 +104,18 @@ class Permissions(protocol.LocalBridge):
             self.assertEqual(run({}).returncode, 0)
             self.assertNotIn("mcp__math", self.mock.received[0][2]["messages"][0]["content"])
 
+    def test_project_instructions_reach_the_model(self):
+        with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            rule = "Rule " + secrets.token_hex(8)
+            (Path(root) / "AGENTS.md").write_text(rule)
+            result = subprocess.run(
+                [sys.executable, "-I", protocol.ROOT / "launch.py", "--connect", "--json", "Answer OK."],
+                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                env={"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "LITORNE_API_KEY": protocol.CLIENT},
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(rule, str(self.mock.received[0][2]["messages"]))
+
     def test_fresh_clients_keep_the_same_system_prefix(self):
         with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
             project = Path(root) / "project"
@@ -121,8 +133,10 @@ class Permissions(protocol.LocalBridge):
             first, second = [req["messages"][0] for _, _, req in self.mock.received]
             self.assertEqual(first["role"], "system")
             self.assertTrue(first == second, "The system prompt changed across fresh clients")
-            for omitted in ("require_escalated", "Available skills", "SKILL.md"):
-                self.assertNotIn(omitted, first["content"])
+            for omitted in ("require_escalated", "Available skills", "SKILL.md",
+                            "<permissions instructions>", "<environment_context>"):
+                self.assertNotIn(omitted, str(self.mock.received[0][2]["messages"]))
+            self.assertIn(json.dumps(str(project.resolve()), ensure_ascii=False), first["content"])
 
     def test_write_then_default_on_the_same_server(self):
         with http.server.HTTPServer(("127.0.0.1", 0), Witness) as witness:

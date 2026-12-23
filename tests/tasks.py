@@ -225,7 +225,8 @@ def solve(name, flags, log, limit):
     passes = entries(log, offset)
     generations = [p for line in passes for p in line["passes"]]
     total = lambda key: sum(p.get(key) or 0 for p in generations)  # noqa: E731
-    return {"task": name, "passed": not failure, "failure": failure, "seconds": round(seconds, 1),
+    # Right files are not enough: the user must also get an answer.
+    return {"task": name, "passed": not failure and end.get("type") == "turn.completed", "failure": failure, "seconds": round(seconds, 1),
             "turn": end.get("type", "timeout"), "error": (end.get("error") or {}).get("message", "")[:200],
             "commands": len(ran), "failed_commands": sum(i.get("exit_code") != 0 for i in ran),
             "requests": len(passes), "invalid_calls": sum(p["retry"] == "repair" for p in passes),

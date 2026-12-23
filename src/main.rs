@@ -21,7 +21,14 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use request::MODEL;
 use serde_json::{Value, json};
-use std::{convert::Infallible, env, process::ExitCode, sync::Arc, time::Instant};
+use std::{
+    convert::Infallible,
+    env,
+    hash::{DefaultHasher, Hash, Hasher},
+    process::ExitCode,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
@@ -39,6 +46,36 @@ struct Local {
     upstream: String,
     session: header::HeaderValue,
     slot: Arc<Semaphore>,
+    // Codex session and tool rules of the last request, never its conversation. Two clients
+    // may send the same key, so a hash up to the first user message completes it.
+    rules: Mutex<Option<((String, u64), String)>>,
+}
+
+impl Local {
+    fn translate(&self, data: &Value, budget: Option<u64>) -> tools::Check<request::Plan> {
+        let mut last = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
+        let input = &data["input"];
+        let start = input
+            .as_array()
+            .and_then(|items| items.split_inclusive(|m| m["role"] == "user").next())
+            .map_or_else(|| input.to_string(), |start| json!(start).to_string());
+        let mut first = DefaultHasher::new();
+        start.hash(&mut first);
+        let session = data["prompt_cache_key"]
+            .as_str()
+            .map(|key| (key.to_owned(), first.finish()));
+        let rules = last
+            .as_ref()
+            .filter(|(id, _)| session.as_ref() == Some(id))
+            .map(|(_, rules)| rules.as_str());
+        let plan = request::translate(data, budget, rules)?;
+        if let Some(id) = session
+            && plan.tools.active()
+        {
+            *last = Some((id, plan.tools.instructions()));
+        }
+        Ok(plan)
+    }
 }
 
 fn read_key(key: &str) -> Option<String> {
@@ -139,7 +176,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
         return error(S::BAD_REQUEST, "Invalid JSON");
     };
     let begin = Instant::now();
-    let plan = match request::translate(&data, thinking.budget()) {
+    let plan = match local.translate(&data, thinking.budget()) {
         Ok(plan) => plan,
         Err(msg) => {
             Events::new(Default::default(), None).log(begin, thinking.label(), Some(msg));
@@ -210,6 +247,7 @@ async fn main() -> ExitCode {
         upstream,
         session: events::id("session").parse().expect("ASCII session ID"),
         slot: Arc::new(Semaphore::new(1)),
+        rules: Mutex::new(None),
     });
     let Ok(listener) = TcpListener::bind(ADDR).await else {
         eprintln!("Cannot listen on {ADDR}.");

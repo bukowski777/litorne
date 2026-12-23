@@ -1,6 +1,6 @@
 use crate::events::{Events, Retry};
 use crate::request::append_hint;
-use crate::tools::Check;
+use crate::tools::{CUT, Check};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -78,6 +78,15 @@ impl Thinking {
 // No byte arrives during prefill. A full context took 45 to 103 s on M5 Macs.
 const PREFILL_LIMIT: Duration = Duration::from_secs(300);
 
+// A file about this format may quote the tag. A past call holds it twice.
+fn quotes_calls(messages: &Value) -> bool {
+    messages.as_array().into_iter().flatten().any(|m| {
+        let text = m["content"].as_str().unwrap_or_default();
+        let tags = text.matches("tool_call>").count();
+        m["role"] == "user" && tags > 0 || m["role"] == "assistant" && tags > 2
+    })
+}
+
 // Both generations use the same fixed loopback endpoint and share the output budget.
 pub async fn generate(
     key: &str,
@@ -87,10 +96,27 @@ pub async fn generate(
 ) -> Check<Value> {
     let total = body["max_tokens"].as_u64().ok_or("Missing output budget")?;
     body["max_tokens"] = thinking.first_limit(total, events.tools_active()).into();
+    // Thinking may name such a command without running it.
+    let stops = events.tools.stops();
+    let guarded = events.tools_active() && thinking == Thinking::Off && !stops.is_empty();
+    let mut first = body.clone();
+    if guarded {
+        first["stop"] = stops.into();
+    }
+    // Only the first call counts, but Gemma sometimes writes on until the output limit.
+    // An engine without this option ignores it.
+    if events.tools_active() && !quotes_calls(&body["messages"]) {
+        first["stop_after_tag"] = "tool_call".into();
+    }
     let begin = Instant::now();
-    let (reason, usage, timings) = stream(key, &body, events, thinking).await?;
+    let (reason, usage, timings) = stream(key, &first, events, thinking).await?;
     events.record(begin, &reason, &timings);
-    if let Some(request) = events.pending_call()? {
+    let mut pending = events.pending_call()?;
+    let stopped = guarded && reason == "stop" && events.stopped();
+    if pending.is_none() && reason == "stop" {
+        pending = events.unread();
+    }
+    if let Some(request) = pending {
         // Never feed the model its candidate. Only a malformed call can be
         // regenerated without an exact match.
         if reason != "stop" && !(reason == "length" && matches!(request, Retry::Repair(_))) {
@@ -104,7 +130,15 @@ pub async fn generate(
         body["max_tokens"] = Value::from(left);
         let mut hint = match &request {
             Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
-            Retry::Repair(problem) => format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text.{}", events.retry_format()),
+            Retry::Answer(_) => "Stop here and do not run anything else. In one or two sentences, in the language of the request, tell the user what is done, and what is not.".to_owned(),
+            Retry::Repair(problem) => {
+                let problem = if stopped && problem == CUT {
+                    format!("Do not write {} again: a reply cannot hold it. If you have not seen the exact lines to change, print them first with grep -n -A 9. Then change only them, with python3 - <<'EOF' and str.replace. Write it again only if the user asked to replace all of it with a short text.", events.tools.long.join(" or "))
+                } else {
+                    problem.clone()
+                };
+                format!("{problem} Retry the requested task with exactly one complete <tool_call> block. No other text.{}", events.retry_format())
+            }
         };
         if reason == "length" {
             let lines = (left / 32).clamp(1, 16);
@@ -131,8 +165,13 @@ pub async fn generate(
         {
             return Err("Unexpected reasoning in a normal tool confirmation");
         }
-        events.verify(request, retry, &stop, &used, &stats)?;
+        events.verify(request, retry, &stop, &used, &stats).await?;
         return events.finish(&stop, &usage, &timings).await;
+    }
+    if stopped {
+        return Err(
+            "The answer was cut before a command that writes a long file. Ask for the lines to change instead.",
+        );
     }
     events.finish(&reason, &usage, &timings).await
 }
