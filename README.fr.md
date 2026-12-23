@@ -7,7 +7,7 @@
 <p align="center"><strong>Codex CLI, avec un modèle qui tourne sur votre Mac.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases">v0.5.0</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">v0.5.1</a> ·
   <a href="#installer">Installer</a> ·
   <a href="#utiliser">Utiliser</a> ·
   <a href="docs/benchmark.md">Mesures</a> ·
@@ -100,7 +100,7 @@ cd /chemin/vers/votre/projet
 
 Écrivez vos consignes dans un fichier `AGENTS.md` à la racine du projet. Pour garder le modèle en mémoire entre deux sessions, utilisez [`--serve` et `--connect`](docs/api.md).
 
-**MCP** : aucun serveur externe n’est activé par défaut. Seul [OpenZIM](https://github.com/cameronrye/openzim-mcp), avec la bibliothèque Alexandrie, a été testé de bout en bout, en v0.4.0. Chaque outil que vous autorisez agit sans confirmation, même hors du bac à sable.
+**MCP** : aucun serveur externe n’est activé par défaut. Nous avons testé [OpenZIM](https://github.com/cameronrye/openzim-mcp) de bout en bout avec la bibliothèque Alexandrie. Chaque outil que vous autorisez agit sans confirmation, même hors du bac à sable.
 
 ## Comment ça marche
 

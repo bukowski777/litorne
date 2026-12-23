@@ -7,6 +7,7 @@ pub const CLOSE: &str = "</tool_call>";
 pub const SHELL_RULE: &str =
     "To run a shell command, write the raw command, without JSON or escaping:\n";
 pub const CUT: &str = "Incomplete tool call. Close it with </tool_call>.";
+const ALEXANDRIE: &str = "mcp__alexandrie";
 pub type Check<T> = Result<T, &'static str>;
 
 // Only format errors may be sent back to the model. Never include generated
@@ -560,7 +561,9 @@ impl Tools {
     fn shared_help(&self) -> BTreeMap<&str, &str> {
         let mut groups = BTreeMap::<&str, Vec<&str>>::new();
         for name in &self.enabled {
-            if let Some(ns) = self.namespaces.get(name) {
+            if let Some(ns) = self.namespaces.get(name)
+                && ns != ALEXANDRIE
+            {
                 groups
                     .entry(ns)
                     .or_default()
@@ -675,15 +678,29 @@ impl Tools {
                     if let Some(ns) = self.namespaces.get(name) {
                         compact_schema(&mut summary["parameters"]);
                         if let Some(desc) = spec["description"].as_str() {
-                            summary["description"] = desc
-                                .strip_suffix(shared.get(ns.as_str()).copied().unwrap_or(""))
-                                .unwrap_or(desc)
+                            let brief = if ns == ALEXANDRIE {
+                                desc.split_once("\n\n").map_or(desc, |(first, _)| first)
+                            } else {
+                                desc.strip_suffix(shared.get(ns.as_str()).copied().unwrap_or(""))
+                                    .unwrap_or(desc)
+                            };
+                            let mut description = brief
                                 .lines()
                                 .map(str::trim)
                                 .filter(|l| !l.is_empty())
                                 .collect::<Vec<_>>()
-                                .join("\n")
-                                .into();
+                                .join("\n");
+                            if name == "mcp__alexandrie.zim_search" {
+                                description.push_str(
+                                    " Modes: fulltext for article text (default), title for titles, suggest for prefixes. \
+                                     Use cross_file=true without zim_file_path with fulltext or title.",
+                                );
+                            } else if name == "mcp__alexandrie.zim_health" {
+                                description.push_str(
+                                    " Use {} for server status and readable archives. Pass zim_file_path to validate one archive.",
+                                );
+                            }
+                            summary["description"] = description.into();
                         }
                     }
                 } else {
@@ -692,6 +709,14 @@ impl Tools {
                 rules.push_str(&summary.to_string());
                 rules.push('\n');
             }
+        }
+        if self.enabled.contains("mcp__alexandrie.zim_health") {
+            rules.push_str("For an Alexandrie server-wide health check, use exactly this call:\n");
+            rules.push_str(if short {
+                "<tool_call>\nmcp__alexandrie.zim_health{}\n</tool_call>\n"
+            } else {
+                "<tool_call>{\"name\":\"mcp__alexandrie.zim_health\",\"arguments\":{}}</tool_call>\n"
+            });
         }
         rules.push_str(
             "Read a file before you change it, test it or answer about it. A tool call must be the entire reply. \

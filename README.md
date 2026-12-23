@@ -7,7 +7,7 @@
 <p align="center"><strong>Codex CLI, with a model that runs on your Mac.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases">v0.5.0</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">v0.5.1</a> ·
   <a href="#install">Install</a> ·
   <a href="#use">Use</a> ·
   <a href="docs/benchmark.md">Measurements</a> ·
@@ -100,7 +100,7 @@ cd /path/to/your/project
 
 Put your own rules in an `AGENTS.md` file at the root of the project. To keep the model in memory between sessions, use [`--serve` and `--connect`](docs/api.md).
 
-**MCP**: external servers are off by default. Only [OpenZIM](https://github.com/cameronrye/openzim-mcp), with the Alexandrie library, was tested end to end, in v0.4.0. Each tool you allow runs without confirmation, even outside the sandbox.
+**MCP**: external servers are off by default. We tested [OpenZIM](https://github.com/cameronrye/openzim-mcp) end to end with the Alexandrie library. Each tool you allow runs without confirmation, even outside the sandbox.
 
 ## How it works
 

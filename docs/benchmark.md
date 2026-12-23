@@ -89,6 +89,17 @@ We ran the Alexandrie series first, with eight read-only tools enabled, then the
 
 Median end-to-end throughput was **75.24 tokens/s with Alexandrie enabled** and **86.40 tokens/s without MCP**. All six turns passed the file-read and response checks and exceeded the 50 tokens/s target. Background load was uncontrolled.
 
+## v0.5.1 Alexandrie latency on a 32 GB M5
+
+On 23 December 2026, we compared v0.5.0 with the compact Alexandrie prompts included in v0.5.1. Both variants used Codex CLI 0.179.0, the same rebuilt Fieldfare M5 profile and eight read-only OpenZIM tools on a 32 GB M5 on AC power. Each scenario used three fresh engines and clients per variant, with the same prompt and archive set. The search trials alternated between variants.
+
+| Scenario | Median turn, v0.5.0 | Median turn, compact profile | Median new input tokens, v0.5.0 / compact profile |
+| --- | ---: | ---: | ---: |
+| `zim_health` server status | 21.61 s | **7.41 s** | 9,695 / 3,005 |
+| `zim_search` full-text search for compost | 30.17 s | **19.48 s** | 12,735 / 8,093 |
+
+From client launch through the final response, including engine startup, the medians went from 25.74 s to 11.70 s for health and from 34.65 s to 23.64 s for search. Every health turn reported ten readable archives. Every search covered ten indexes with zero failures and found Ékopédia's `A/Compost`. Median search tool time was 1.53 s before and 1.54 s after. The search results remain complete in the model prompt. [Per-trial data](https://github.com/bukowski777/litorne/releases/download/v0.5.1/litorne-v0.5.1-m5.json)
+
 ## Optional MCP on a 32 GB M5
 
 On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the existing 4-bit Gemma and DFlash engine on macOS 27.3. A local timer captured Codex events through stdout closure, using the benchmark workload and success checks. Each row has its own arithmetic warm-up and three fresh read-only clients. The three candidate rows shared a running engine.
