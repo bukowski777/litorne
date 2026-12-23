@@ -7,7 +7,7 @@
 <p align="center"><strong>Codex CLI, avec un modèle qui tourne sur votre Mac.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/bukowski777/litorne/releases">v0.5.1</a> ·
+  <a href="https://github.com/bukowski777/litorne/releases">v0.5.2</a> ·
   <a href="#installer">Installer</a> ·
   <a href="#utiliser">Utiliser</a> ·
   <a href="docs/benchmark.md">Mesures</a> ·
