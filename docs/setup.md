@@ -61,6 +61,8 @@ Litorne starts with external MCP servers disabled. It does not import your usual
 
 **What we tested in v0.4.0.** With Codex CLI 0.179.0, the only document server tested end to end was [OpenZIM MCP](https://github.com/cameronrye/openzim-mcp) 3.5.2 in **Alexandrie**, a local offline library. Its STDIO server used [python-libzim](https://github.com/openzim/python-libzim) 3.13.1 and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.3.0. The profile exposed eight read-only tools. We checked archive availability with `zim_health`, searched with `zim_search` and passed a result to a separate [arithmetic test server](../tests/mcp_server.py) in the same session.
 
+**What changed in v0.5.0.** Gemma now writes MCP calls in a [shorter format](api.md#mcp-functions). We checked it with the arithmetic server, a small search library and a notebook that writes, not with OpenZIM again.
+
 Litorne ships neither Alexandrie nor its archives. For another server, check its authentication requirements and [supported tool schemas](api.md#mcp-functions), then verify a read-only call before enabling more tools.
 
 Start with the [example](../examples/mcp.json). Keep your copy outside the workspace at a path you control. Review the executable, its arguments and every tool before enabling it. An MCP server can act with your account's permissions even in a read-only session.
@@ -99,7 +101,7 @@ Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This
 | `./launch.py --connect` | Read-only on a running server |
 | `./launch.py --connect --workspace-write` | Write access for this client only |
 
-Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access.
+Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access. Gemma learns its access at launch, so restart the client to change it.
 
 Choose a dedicated project directory and back up your work. Write access permits deletion and overwriting. It does not grant network access to commands. See [Security](../SECURITY.md) for the protected paths and limits.
 

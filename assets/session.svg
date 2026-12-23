@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 445" width="760" height="445" role="img" aria-labelledby="t">
+  <title id="t">A Litorne session on an M5 Pro: Gemma reads two files, fixes one line of price.py, runs the tests, which pass, then explains the change. Total time: 8.8 seconds.</title>
+  <style>
+    text { font: 15px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; fill: #f3e6cf }
+    .m { fill: #f39a24 } .p { font-weight: 600 } .r { fill: #a9c7cb } .o { fill: #86a3a8 } .k { fill: #9fd6a0 } .e { fill: #f39a24 } .h { font-size: 13px; fill: #86a3a8 }
+  </style>
+  <rect width="760" height="445" rx="12" fill="#10292f"/>
+  <path d="M0 12A12 12 0 0 1 12 0H748A12 12 0 0 1 760 12V40H0Z" fill="#17383f"/>
+  <circle cx="24" cy="20" r="6" fill="#b5451b"/><circle cx="44" cy="20" r="6" fill="#f39a24"/><circle cx="64" cy="20" r="6" fill="#6b7790"/>
+  <text class="h" x="380" y="25" text-anchor="middle">Codex CLI with Gemma 4, on an M5 Pro</text>
+  <text class="p" x="28" y="78"><tspan class="m">$ </tspan>litorne --workspace-write 'The tests fail. Fix the bug.'</text>
+  <text class="r" x="28" y="115"><tspan class="m">› </tspan>ls -R</text>
+  <text class="r" x="28" y="140"><tspan class="m">› </tspan>cat price.py test_price.py</text>
+  <text class="r" x="28" y="165"><tspan class="m">› </tspan>tee price.py</text>
+  <text class="o" x="28" y="190">  − return round(amount * (1 + rate / 100), 2)</text>
+  <text class="k" x="28" y="215">  + return round(amount * (1 - rate / 100), 2)</text>
+  <text class="r" x="28" y="240"><tspan class="m">› </tspan>python3 test_price.py</text>
+  <text class="o" x="28" y="265">  Ran 2 tests in 0.000s</text>
+  <text class="k" x="28" y="290">  OK</text>
+  <text class="s" x="28" y="327">The bug was in the discount function where it was adding the discount instead</text>
+  <text class="s" x="28" y="352">of subtracting it. I have corrected the formula to amount * (1 - rate / 100)</text>
+  <text class="s" x="28" y="377">and verified that the tests pass.</text>
+  <text class="e" x="28" y="414">8.8 s, engine start included</text>
+</svg>

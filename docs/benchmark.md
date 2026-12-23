@@ -31,6 +31,47 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## v0.5.0: same tasks, less rereading
+
+On 22 and 23 December 2026 we ran v0.4.0 (`9401592`) and v0.5.0 on the same 24 GB M5 Pro, on AC power, with Codex CLI 0.179.0 and the [task test](#v030-task-success). Each version made two passes over the 24 tasks and the ten control tasks. A task passes when its files are right and the turn ends without an error. v0.5.0 used the rebuilt [M5 profile](../optimizations/README.md).
+
+| Two passes | v0.4.0 | v0.5.0 |
+| --- | ---: | ---: |
+| Tasks passed, of 48 | 35 | **43** |
+| Control tasks passed, of 20 | 16 | **20** |
+| Median time per task | 6.6 s | **3.4 s** |
+| Average time for the 24 tasks | 439 s | **209 s** |
+| Prompt tokens read for the 24 tasks, average | 104,317 | **57,252** |
+| Tokens written for the 24 tasks, average | 32,953 | **13,732** |
+
+The model and its speed are the same. The time went into reading or writing text that nobody used:
+
+| What Gemma no longer does | v0.4.0 | v0.5.0 |
+| --- | ---: | ---: |
+| Read the instructions again when a session starts (median) | 1,626 tokens, 1.46 s | **72 tokens, 0.16 s** |
+| Read a long session again after an interrupted reply | 13,610 tokens, 13.4 s | **40 tokens, 0.2 s** |
+| Read it again before Codex summarizes it | 13,475 tokens, 13.3 s | **49 tokens, 0.2 s** |
+| Write on after its first tool call, for the 24 tasks | 134 s | **0 s** |
+
+The first and third gains come from the bridge. The other two need the rebuilt engine.
+
+Each v0.4.0 task had 150 s, as in v0.3.0, and two of them were stopped at that limit. The longest v0.5.0 task took 80 s. Two passes are a small sample: one or two tasks change from one pass to the next. v0.5.0 was faster on 23 of the 24 tasks. Both versions failed twice to rename a function across a project and to write a long module.
+
+The last two fixes came from three of the control tasks: a file replaced without being read, and a loop that ended without an answer. These tasks are therefore no longer an independent control. Before the fixes, earlier builds of v0.5.0 had passed 49 of 60 over six passes, about the same rate as v0.4.0.
+
+The final build also corrects three details found in review. They change no decision on the 989 file writes recorded during our tests. One more pass with this build gave 22 of 24 tasks in 234 s and 10 of 10 control tasks. One failure is still open: after a correct answer, Gemma repeated the same command until the output limit.
+
+Nineteen more requests use one file of 37 to 83 KB, too long for a single reply: count lines in a log, change one function, replace a README with a short one. In one pass, v0.4.0 passed 2 of 19 and v0.5.0 passed 15. We stopped v0.4.0 after 150 s per request, or 600 s for the first six. No v0.5.0 request took more than 106 s. Ten of them helped us choose how v0.5.0 handles long files, so this is not a control.
+
+We also asked short questions about two small projects in the default read-only mode, in English and in French. The first set helped us choose the new instructions. The second one is a control. The table shows the final build of v0.5.0. An earlier build with the same instructions gave 15 and 12 right answers. In one of its answers, v0.4.0 announced a change that the sandbox had refused.
+
+| One pass | v0.4.0 | v0.5.0 |
+| --- | ---: | ---: |
+| Right answers, first set of 16 | 8 | **15** |
+| Right answers, control set of 12 | 5 | **11** |
+| Answers in the language of the question, of 28 | 17 | **27** |
+| Average time per question | 6.7 s | **1.8 s** |
+
 ## Optional MCP on a 32 GB M5
 
 On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the existing 4-bit Gemma and DFlash engine on macOS 27.3. A local timer captured Codex events through stdout closure, using the benchmark workload and success checks. Each row has its own arithmetic warm-up and three fresh read-only clients. The three candidate rows shared a running engine.
@@ -46,7 +87,7 @@ The MCP tools were available but the task only called the shell. The larger cata
 
 ## v0.3.0: task success
 
-[`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
+[`tests/tasks.py`](../tests/tasks.py) gives a real Codex client 24 small edits in temporary projects: fix a bug, add a test, edit an SVG with `<mask>`, write a long file. It scores each one by running the result. Since v0.5.0 the turn must also end without an error. With a server started as above, run `/usr/bin/python3 -I tests/tasks.py --timeout 150` from the same subshell.
 
 On 22 December 2026 we ran it on a 24 GB M5 Pro with Codex CLI 0.179.0 and the unchanged M5 engine. Ten more tasks, never used to choose a setting, served as a control.
 
@@ -232,3 +273,9 @@ Each row uses three warm turns of the same task. The last three rows use the sam
 | Release, Edge closed, other Fieldfare session idle | 63.89 |
 
 Across all nine release turns the median was **49.88 tokens/s**. Background load and generated text varied between runs. These results cannot isolate the effect of a single change or guarantee a minimum throughput. Short replies are particularly sensitive to startup and prompt costs.
+
+## How does Gemma compare with frontier models?
+
+On the December 2026 [Epoch Capabilities Index](https://epoch.ai/data-insights/naive-eci-frontier), Gemma 4 26B-A4B scores **141.7 points**, behind GPT-6.2 Astra (170.9) and Claude Fable 5.2 (172.4). This index combines multiple evaluations. It cannot predict how often an agent will solve tasks in your repository.
+
+On LiveCodeBench v6 programming problems, [Google reports 77.1%](https://deepmind.google/models/gemma/gemma-4/) for this model with *Thinking* enabled. [Fieldfare disables it by default](https://github.com/zw5/ane-fieldfare/blob/c17d0c27c26ab9984a62f3b9e9d12cc77a7c0f82/Sources/ANEFieldfareHotpath/Tokenization/Tokenizer.swift#L258-L286). Neither score measures the 4-bit setup used here.
