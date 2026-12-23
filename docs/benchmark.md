@@ -72,6 +72,23 @@ We also asked short questions about two small projects in the default read-only 
 | Answers in the language of the question, of 28 | 17 | **27** |
 | Average time per question | 6.7 s | **1.8 s** |
 
+## v0.5.0 throughput on a 32 GB M5
+
+On 23 December 2026, we ran the [full-turn benchmark](#run-it) with the v0.5.0 source release (`68b440c`) on a 32 GB Apple M5 on AC power. The Mac ran macOS 27.3, Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the rebuilt [M5 profile](../optimizations/README.md) with 4-bit Gemma and DFlash. Both series used the read-only profile with Thinking off.
+
+We ran the Alexandrie series first, with eight read-only tools enabled, then the series without MCP. Each series started a fresh engine, ran one arithmetic warm-up and timed three fresh clients. The timed task reads a file through `exec_command` and generates Python code. The Alexandrie runs include tool discovery in the measured time and the tool catalog in the prompt.
+
+| Configuration | Run | Wall time (s) | Input tokens | Cached input tokens | Output tokens | Tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alexandrie enabled | 1 | 24.25 | 13,809 | 13,610 | 1,756 | 72.40 |
+| Alexandrie enabled | 2 | 21.47 | 13,809 | 13,656 | 1,615 | 75.24 |
+| Alexandrie enabled | 3 | 22.17 | 13,809 | 13,656 | 1,678 | 75.67 |
+| Without MCP | 1 | 17.84 | 1,172 | 972 | 1,484 | 83.18 |
+| Without MCP | 2 | 17.04 | 1,171 | 1,018 | 1,472 | 86.40 |
+| Without MCP | 3 | 16.25 | 1,169 | 1,018 | 1,435 | 88.33 |
+
+Median end-to-end throughput was **75.24 tokens/s with Alexandrie enabled** and **86.40 tokens/s without MCP**. All six turns passed the file-read and response checks and exceeded the 50 tokens/s target. Background load was uncontrolled.
+
 ## Optional MCP on a 32 GB M5
 
 On 22 December 2026 we ran the same warm file-read and code task with Codex CLI 0.179.0, Rust 1.100.1, system Python 3.9.6 and the existing 4-bit Gemma and DFlash engine on macOS 27.3. A local timer captured Codex events through stdout closure, using the benchmark workload and success checks. Each row has its own arithmetic warm-up and three fresh read-only clients. The three candidate rows shared a running engine.

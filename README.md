@@ -22,7 +22,7 @@ Ask it to explain a project, fix a bug or write tests. Gemma 4 works locally, wi
   <sub>Real session, simplified display.</sub>
 </p>
 
-**43 of 48 coding runs succeeded, half of them in under 4 seconds**, on a 24 GB M5 Pro. **78 tokens per second** on a 32 GB M5. [See the measurements](docs/benchmark.md)
+**43 of 48 coding runs succeeded, half of them in under 4 seconds**, on a 24 GB M5 Pro. On a 32 GB M5, v0.5.0 measured a median of **86.40 tokens/s without MCP** and **75.24 tokens/s with Alexandrie enabled**. [See the measurements](docs/benchmark.md#v050-throughput-on-a-32-gb-m5)
 
 ## Is it for you?
 
