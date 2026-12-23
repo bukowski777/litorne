@@ -147,6 +147,10 @@ When the first pass reaches its output limit during a call, Litorne tells the mo
 
 The bridge makes at most one extra generation per request. A retry, confirmation or repeated-command warning goes at the end of the last user message so the original prompt remains a common prefix. Usage totals include both generations and `timings.model_requests` is 2 when a second pass succeeds.
 
+### Repeated text
+
+Gemma sometimes repeats one passage until the output limit, which takes about a minute. When the last 2,400 bytes of a reply repeat a passage of up to 800 bytes, the bridge stops reading and the engine stops writing. A complete first call is kept, under the same checks as any other. If the call was cut, the bridge asks for a different and shorter command, without comments, and with a Python loop for equal lines. If the reply was plain text, it ends with a note that says so. Token counts for the stopped pass are estimates, and its input tokens count as zero. This is off with Thinking. A second loop in a row ends the turn with an error. The match is exact, so a loop with small differences still runs to the limit. A file with more than about 2,400 bytes of identical lines counts as a loop.
+
 ### When a model writes an introduction before a tool call
 
 In automatic mode, a valid trailing call on its own line after prose needs confirmation, even after a colon such as in “Je lis le fichier :”. Litorne holds back the markup and requests a separate generation from the original history, without adding the proposed call to it. Only a matching standalone result with the same validated name and arguments can become a call. A different call, a second mixed response or an invalid confirmation fails the response. Inline examples, fenced blocks and explicit labels such as `Example:` or `Exemple :` stay as text.

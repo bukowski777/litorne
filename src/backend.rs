@@ -1,4 +1,4 @@
-use crate::events::{Events, Retry};
+use crate::events::{Events, REPEATED, Retry};
 use crate::request::append_hint;
 use crate::tools::{CUT, Check};
 use http_body_util::{BodyExt, Full};
@@ -113,13 +113,17 @@ pub async fn generate(
     events.record(begin, &reason, &timings);
     let mut pending = events.pending_call()?;
     let stopped = guarded && reason == "stop" && events.stopped();
-    if pending.is_none() && reason == "stop" {
+    let repeated = reason == REPEATED;
+    if pending.is_none() && (reason == "stop" || repeated) {
         pending = events.unread();
     }
     if let Some(request) = pending {
         // Never feed the model its candidate. Only a malformed call can be
         // regenerated without an exact match.
-        if reason != "stop" && !(reason == "length" && matches!(request, Retry::Repair(_))) {
+        if reason != "stop"
+            && !repeated
+            && !(reason == "length" && matches!(request, Retry::Repair(_)))
+        {
             return Err("Incomplete tool request");
         }
         let (_, used_tokens) = Events::counts(&usage, &timings)?;
@@ -134,6 +138,8 @@ pub async fn generate(
             Retry::Repair(problem) => {
                 let problem = if stopped && problem == CUT {
                     format!("Do not write {} again: a reply cannot hold it. If you have not seen the exact lines to change, print them first with grep -n -A 9. Then change only them, with python3 - <<'EOF' and str.replace. Write it again only if the user asked to replace all of it with a short text.", events.tools.long.join(" or "))
+                } else if repeated && problem == CUT {
+                    "Your last call never ended: it kept adding the same text. Choose a different and much shorter command, without comments. To write many equal lines, use a loop in python3 - <<'EOF'.".to_owned()
                 } else {
                     problem.clone()
                 };
@@ -271,6 +277,12 @@ async fn stream(
                                 return Err(BAD);
                             }
                             events.delta(piece).await?;
+                            // Leaving stops the engine, which keeps the prompt in its cache.
+                            if thinking == Thinking::Off
+                                && let Some(cut) = events.repeated()
+                            {
+                                return Ok(cut);
+                            }
                         }
                         if let Some(stop) = c["finish_reason"].as_str() {
                             finish = Some(stop.to_owned());
