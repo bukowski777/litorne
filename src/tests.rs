@@ -999,6 +999,139 @@ fn mcp_resource_text_is_quoted_and_binary_is_omitted() {
     assert!(!result.contains("private-"));
 }
 
+#[test]
+fn alexandrie_compacts_model_help_for_all_eight_tools() {
+    let names = [
+        "zim_browse",
+        "zim_get",
+        "zim_get_section",
+        "zim_health",
+        "zim_links",
+        "zim_metadata",
+        "zim_query",
+        "zim_search",
+    ];
+    let mut r = catalog();
+    r["tools"][1] = json!({
+        "type":"namespace", "name":"mcp__alexandrie",
+        "tools":names.map(|name| json!({
+            "type":"function", "name":name,
+            "description":format!("Use {name}.\n\n{}", "Long Alexandrie example. ".repeat(20)),
+            "parameters":{"type":"object","properties":{"zim_file_path":{"type":"string"}}}
+        }))
+    });
+    r["tools"][2]["tools"][0]["description"] = "Example from another MCP.".into();
+    let tools = Tools::from_request(&r).unwrap();
+    let prompt = tools.instructions();
+    for name in names {
+        assert!(prompt.contains(&format!("mcp__alexandrie.{name}")));
+        assert!(prompt.contains(&format!("Use {name}.")));
+        let call = format!(
+            "<tool_call>{{\"name\":\"mcp__alexandrie.{name}\",\"arguments\":{{}}}}</tool_call>"
+        );
+        assert!(tools.parse(&call).is_ok());
+        assert!(
+            tools
+                .parse(&call.replace("\"arguments\":{}", "\"arguments\":{\"zim_file_path\":1}"))
+                .is_err()
+        );
+    }
+    assert!(!prompt.contains("Long Alexandrie example."));
+    assert!(prompt.contains("Example from another MCP."));
+    assert!(prompt.contains("Use cross_file=true without zim_file_path"));
+    assert!(prompt.contains(
+        r#"<tool_call>{"name":"mcp__alexandrie.zim_health","arguments":{}}</tool_call>"#
+    ));
+    r["tools"].as_array_mut().unwrap().push(json!({
+        "type":"function", "name":"exec_command",
+        "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}
+    }));
+    let prompt = Tools::from_request(&r).unwrap().instructions();
+    assert!(prompt.contains("<tool_call>\nmcp__alexandrie.zim_health{}\n</tool_call>"));
+}
+
+#[test]
+fn alexandrie_compacts_only_server_health_in_the_model_history() {
+    let raw = json!({
+        "health":{
+            "status":"degraded","warnings":["An archive is unreadable"],
+            "health_checks":{"permissions_ok":true},"cache_performance":{"hits":42}
+        },
+        "configuration":{"cache_size":100},
+        "loaded_archives":[
+            {"name":"Fixture","path":"/archives/example.zim","readable":false,"size_bytes":42,"warning":"Unreadable"}
+        ],
+        "_meta":{"envelope":"fixture"}
+    });
+    let mut req = catalog();
+    for (index, namespace) in [(1, "mcp__alexandrie"), (2, "mcp__b")] {
+        req["tools"][index]["name"] = namespace.into();
+        req["tools"][index]["tools"][0]["name"] = "zim_health".into();
+        req["tools"][index]["tools"][0]["parameters"] =
+            json!({"type":"object","properties":{"zim_file_path":{"type":"string"}}});
+    }
+    for (namespace, args, data, compact, timed) in [
+        ("mcp__alexandrie", json!({}), raw.clone(), true, false),
+        ("mcp__alexandrie", json!({}), raw.clone(), true, true),
+        (
+            "mcp__alexandrie",
+            json!({"zim_file_path":"/archives/example.zim"}),
+            raw.clone(),
+            false,
+            true,
+        ),
+        ("mcp__b", json!({}), raw.clone(), false, true),
+        (
+            "mcp__alexandrie",
+            json!({}),
+            json!({"error":"Unavailable"}),
+            false,
+            true,
+        ),
+    ] {
+        let mut output = vec![];
+        if timed {
+            output.push(json!({"type":"input_text","text":"Wall time: 0.050 seconds\nOutput:"}));
+        }
+        output.push(json!({"type":"input_text","text":data.to_string()}));
+        req["input"] = json!([
+            {"role":"user","content":"Check archives"},
+            {"type":"function_call","namespace":namespace,"name":"zim_health","arguments":args.to_string(),"call_id":"c"},
+            {"type":"function_call_output","call_id":"c","output":output}
+        ]);
+        let plan = translate(&req, None).unwrap();
+        let result = plan.body["messages"][3]["content"].as_str().unwrap();
+        if timed {
+            assert!(result.contains("> Wall time: 0.050 seconds\n> Output:"));
+        }
+        let quoted = result
+            .lines()
+            .filter_map(|line| line.strip_prefix("> "))
+            .find(|line| line.starts_with('{'))
+            .unwrap();
+        let visible: Value = serde_json::from_str(quoted).unwrap();
+        if compact {
+            assert_eq!(visible["health"]["status"], "degraded");
+            assert_eq!(visible["health"]["warnings"], raw["health"]["warnings"]);
+            assert_eq!(
+                visible["health"]["health_checks"],
+                raw["health"]["health_checks"]
+            );
+            assert_eq!(visible["_meta"], raw["_meta"]);
+            assert_eq!(
+                visible["loaded_archives"],
+                json!([
+                    {"name":"Fixture","path":"/archives/example.zim","readable":false,"warning":"Unreadable"}
+                ])
+            );
+            assert!(visible.get("configuration").is_none());
+            assert!(visible["health"].get("cache_performance").is_none());
+        } else {
+            assert_eq!(visible, data);
+        }
+    }
+}
+
 fn shell_run(command: &str, output: &str) -> Value {
     json!({"model":MODEL, "tools":[
         {"type":"function","name":"exec_command","parameters":{"type":"object"}}

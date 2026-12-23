@@ -229,6 +229,40 @@ fn mcp_output(value: &Value) -> Check<String> {
     Ok(output)
 }
 
+// Keep status, warnings and usable archive paths in the model's copy.
+// Codex already has the original tool result.
+fn compact_alexandrie_health(output: &str) -> Option<String> {
+    let (header, body) = if output.starts_with("Wall time: ") {
+        split_header(output)
+    } else {
+        ("", output)
+    };
+    let mut result: Value = serde_json::from_str(body).ok()?;
+    let object = result.as_object_mut()?;
+    let health = object.get_mut("health")?.as_object_mut()?;
+    health.get("status")?.as_str()?;
+    for field in [
+        "cache_performance",
+        "configuration",
+        "simple_tools_telemetry",
+        "timestamp",
+        "uptime_info",
+    ] {
+        health.remove(field);
+    }
+    for archive in object.get_mut("loaded_archives")?.as_array_mut()? {
+        let archive = archive.as_object_mut()?;
+        archive.get("name")?.as_str()?;
+        archive.get("path")?.as_str()?;
+        archive.get("readable")?.as_bool()?;
+        for field in ["directory", "modified", "size", "size_bytes"] {
+            archive.remove(field);
+        }
+    }
+    object.remove("configuration");
+    Some(format!("{header}{result}"))
+}
+
 fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
@@ -306,9 +340,17 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                         _ => None,
                     };
                     let mcp = !item["namespace"].is_null();
+                    let compact_health =
+                        name == "mcp__alexandrie.zim_health" && args["zim_file_path"].is_null();
                     pending.insert(
                         id,
-                        (checked, qualified.clone(), mcp, command.map(str::to_owned)),
+                        (
+                            checked,
+                            qualified.clone(),
+                            mcp,
+                            command.map(str::to_owned),
+                            compact_health,
+                        ),
                     );
                     let raw =
                         command.filter(|_| args.as_object().is_some_and(|map| map.len() == 1));
@@ -326,7 +368,7 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
                     let id = item["call_id"].as_str().ok_or("Missing call_id")?;
-                    let (call, name, mcp, command) =
+                    let (call, name, mcp, command, compact_health) =
                         pending.remove(id).ok_or("Unmatched tool result")?;
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
@@ -374,6 +416,9 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                                 tools.long.push(file.to_owned());
                             }
                         }
+                    }
+                    if compact_health && let Some(compact) = compact_alexandrie_health(&output) {
+                        output = compact;
                     }
                     push(
                         &mut messages,
