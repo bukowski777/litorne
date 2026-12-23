@@ -21,6 +21,9 @@ TOOL = {"type": "function", "name": "lookup", "parameters": {
     "required": ["n"], "additionalProperties": False}}
 CALL = '<tool_call>{"name":"lookup","arguments":{"n":3}}</tool_call>'
 MIXED = "Je consulte le dossier.\n\n" + CALL
+SHELL = {"type": "function", "name": "exec_command", "parameters": {
+    "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
+SHELL_CALL = "<tool_call>\npwd\n</tool_call>"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -280,13 +283,34 @@ class TestBridge(LocalBridge):
         self.assertIn("Repeated shell call blocked", raw)
         self.assertNotIn("cat example.py", raw)
         self.assertNotIn("response.function_call_arguments", raw)
-        self.assertEqual(len(self.mock.received), 1)
+        self.assertEqual(len(self.mock.received), 2)
         messages = self.mock.received[0][2]["messages"]
         self.assertNotIn("last shell calls were repeated", messages[0]["content"])
         self.assertEqual(messages[-1]["role"], "user")
         result, hint = messages[-1]["content"].rsplit("\n\n", 1)
         self.assertIn("same result", result)
         self.assertIn("last shell calls were repeated", hint)
+
+    def test_third_identical_call_ends_with_an_answer(self):
+        history = [{"role": "user", "content": "Where am I?"}]
+        for i in ("1", "2"):
+            history += [{"type": "function_call", "name": "exec_command", "call_id": i, "arguments": '{"cmd":"pwd"}'},
+                        {"type": "function_call_output", "call_id": i, "output": "/tmp"}]
+        answer = "You are in /tmp."
+        final = answer + "\n\nLitorne stopped this turn: Gemma was repeating the same command. Check the result."
+        for reply, expected in [(SHELL_CALL, final), ("I check again.\n" + SHELL_CALL, "I check again.\n\n" + final)]:
+            with self.subTest(reply=reply):
+                self.mock.received, self.mock.replies = [], [reply, answer]
+                events = self.events(tools=[SHELL], input=history)
+                [item] = events[-1]["response"]["output"]
+                self.assertEqual(item["content"][0]["text"], expected)
+                self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), expected)
+                self.assertEqual(events[-1]["response"]["timings"]["model_requests"], 2)
+                self.assertIn("Stop here and do not run anything else", self.mock.received[1][2]["messages"][-1]["content"])
+        # A client that requires a call must not receive a text.
+        self.mock.received, self.mock.replies = [], [SHELL_CALL, answer]
+        self.assertEqual(request(body(tools=[SHELL], input=history, tool_choice="required"))[0], 502)
+        self.assertEqual(len(self.mock.received), 1)
 
     def test_thinking_requires_the_engine_hidden_token_count(self):
         status, raw = request(body(), path="/v1/thinking/responses")
@@ -369,6 +393,23 @@ class TestBridge(LocalBridge):
         self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "user"])
         self.assertIn("rules", history[0]["content"])
         self.assertIn("result-proof", history[-1]["content"])
+
+    def test_summary_without_tools_keeps_the_rules_of_the_same_session_only(self):
+        history = [{"role": "developer", "content": "base"}, {"role": "user", "content": "Bonjour"}]
+        prompts = []
+        for tools, session in [([TOOL], "a"), ([], "a"), ([], "b"), ([TOOL], "b"), ([], "a")]:
+            self.response(tools=tools, prompt_cache_key=session, input=history)
+            prompts.append(self.mock.received[-1][2]["messages"][0]["content"])
+        self.assertIn("lookup", prompts[0])
+        self.assertEqual(prompts[1], prompts[0])
+        self.assertEqual([prompts[2], prompts[4]], ["base", "base"])
+        # Another client may use the same key.
+        for first, other in [(history, [{"role": "developer", "content": "other"}, history[1]]),
+                             (history, [history[0], {"role": "user", "content": "Salut"}]), ("Bonjour", "Salut")]:
+            with self.subTest(other=other):
+                self.response(tools=[TOOL], prompt_cache_key="a", input=first)
+                self.response(prompt_cache_key="a", input=other)
+                self.assertNotIn("lookup", str(self.mock.received[-1][2]["messages"]))
 
     def test_mixed_text_and_call_requires_an_identical_standalone_confirmation(self):
         self.mock.replies = [MIXED, CALL]
@@ -658,17 +699,117 @@ class TestBridge(LocalBridge):
                 self.assertEqual(result["usage"]["output_tokens"], total)
                 self.assertEqual([o["input"] for o in result["output"]], ["first chunk"])
 
+    def test_first_generation_ends_after_its_first_call(self):
+        inside = "<tool_call>\ncat > a.md <<'EOF'\nClose with </tool_call>"
+        for reply, retries in [(SHELL_CALL, 0), (inside, 1)]:
+            with self.subTest(reply=reply):
+                self.mock.received, self.mock.replies = [], [reply, SHELL_CALL]
+                [call] = self.response(tools=[SHELL])["output"]
+                self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+                first, *others = [r[2] for r in self.mock.received]
+                self.assertEqual(first["stop_after_tag"], "tool_call")
+                # A file may contain that tag. The second attempt can write it.
+                self.assertEqual(["stop_after_tag" in sent for sent in others], [False] * retries)
+
+    def test_a_file_too_long_for_one_reply_is_not_written_again(self):
+        history = [{"role": "user", "content": "Fix it"}]
+        def read(files, lines):
+            n = str(len(history))
+            history.extend([
+                {"type": "function_call", "name": "exec_command", "call_id": n, "arguments": json.dumps({"cmd": "cat " + files})},
+                {"type": "function_call_output", "call_id": n, "output": "    return price\n" * lines}])
+        for files, lines in [("a.py", 1500), ("b.py", 10), ("-n c.py", 1500), ("b.py d.py", 1500)]:
+            read(files, lines)
+        self.mock.replies = ["<tool_call>\n", SHELL_CALL]
+        [call] = self.response(tools=[SHELL], input=history)["output"]
+        self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+        sent = [r[2] for r in self.mock.received]
+        self.assertEqual([r.get("stop") for r in sent], [["tee c.py <<", "cat > c.py <<", "tee a.py <<", "cat > a.py <<"], None])
+        self.assertIn("Do not write a.py or c.py again", sent[1]["messages"][-1]["content"])
+        # The user may want a short file instead. The second reply is free to write it.
+        short = "tee a.py <<'EOF'\npass\nEOF"
+        self.mock.replies = ["<tool_call>\n", f"<tool_call>\n{short}\n</tool_call>"]
+        [call] = self.response(tools=[SHELL], input=history)["output"]
+        self.assertEqual(json.loads(call["arguments"]), {"cmd": short})
+        # A cut answer must not look complete.
+        for reply in ("Run this:\n```sh\n", "Run `"):
+            self.mock.replies = [reply]
+            status, raw = request(body(tools=[SHELL], input=history))
+            self.assertEqual(status, 502)
+            self.assertIn("The answer was cut", json.loads(raw)["error"]["message"])
+        self.mock.replies = ["Run this:\n```sh\nls\n```"]
+        self.assertEqual(self.response(tools=[SHELL], input=history)["status"], "completed")
+        # Another incomplete call keeps its own hint.
+        self.mock.received, self.mock.replies = [], ["<tool_call>\ngrep -n price a.py", SHELL_CALL]
+        self.response(tools=[SHELL], input=history)
+        self.assertIn("Close it with </tool_call>", self.mock.received[1][2]["messages"][-1]["content"])
+        self.mock.replies, self.mock.reasoning = None, 1
+        for options, path in [({}, "/v1/responses"), ({"tools": [SHELL]}, "/v1/thinking/responses")]:
+            self.assertEqual(request(body(input=history, **options), path=path)[0], 200)
+            self.assertNotIn("stop", self.mock.received[-1][2])
+        self.mock.reasoning = None
+        # The last reading decides.
+        read("a.py", 10)
+        read("c.py", 10)
+        self.response(tools=[SHELL], input=history)
+        self.assertNotIn("stop", self.mock.received[-1][2])
+
+    def test_an_existing_file_is_read_before_it_is_replaced(self):
+        def past(*runs):
+            history = [{"role": "user", "content": "Split it"}]
+            for n, (cmd, output) in enumerate(runs):
+                history += [{"type": "function_call", "name": "exec_command", "call_id": str(n), "arguments": json.dumps({"cmd": cmd})},
+                            {"type": "function_call_output", "call_id": str(n), "output": output}]
+            return history
+        def write(file, text="pass"):
+            return f"tee {file} <<'EOF'\n{text}\nEOF"
+        listing = ("ls -RF", "main.py\nrun.sh*\n\n./src:\nutil.py\n")
+        for runs, file, retries in [([listing], "main.py", 1), ([listing], "src/util.py", 1), ([listing], "'run.sh'", 1),
+                                    ([("find . -type f", "./src/util.py\n")], "src/util.py", 1),
+                                    # Naming a file inside another one is not reading it.
+                                    ([listing, (write("notes.md", "Run main.py"), "Run main.py\n")], "main.py", 1),
+                                    # Neither is reading a file whose name ends the same way.
+                                    ([("ls", "main.py\ntest_main.py\n"), ("cat test_main.py", "import main\n")], "main.py", 1),
+                                    ([("ls", "main.py\n"), ("cat ./main.py", "pass\n")], "main.py", 0),
+                                    ([listing], "new.py", 0), ([], "main.py", 0), ([("cat a.md", "See main.py\n")], "main.py", 0),
+                                    ([("cat main.py", "pass\n"), listing], "main.py", 0), ([listing, (write("main.py"), "pass\n")], "main.py", 0),
+                                    ([listing, ("python3 - <<'EOF'\nprint(open('main.py').read())\nEOF", "pass\n")], "main.py", 0)]:
+            with self.subTest(runs=runs, file=file):
+                self.mock.received, self.mock.replies = [], [f"<tool_call>\n{write(file)}\n</tool_call>"] * 2
+                # The second reply is free: the user may want a new text.
+                [call] = self.response(tools=[SHELL], input=past(*runs))["output"]
+                self.assertEqual(json.loads(call["arguments"]), {"cmd": write(file)})
+                hints = [r[2]["messages"][-1]["content"] for r in self.mock.received[1:]]
+                self.assertEqual([f"{file} already exists and you have not read it" in hint for hint in hints], [True] * retries)
+        # After visible text the call may be an example, so it needs an exact confirmation.
+        call = f"<tool_call>\n{write('main.py')}\n</tool_call>"
+        self.mock.received, self.mock.replies = [], ["Run this:\n" + call, "Tell me when it is done."]
+        self.assertEqual(self.response(tools=[SHELL], input=past(listing))["output"][0]["type"], "message")
+        self.assertIn("Check the requested task again", self.mock.received[1][2]["messages"][-1]["content"])
+        # Too little is left for a second reply when the first one reached the limit.
+        self.mock.received, self.mock.replies, self.mock.finish = [], [call + "\n<tool_call>\nls"], "length"
+        [item] = self.response(tools=[SHELL], input=past(listing))["output"]
+        self.assertEqual(json.loads(item["arguments"]), {"cmd": write("main.py")})
+
+    def test_generation_goes_on_without_tools_or_about_this_format(self):
+        write = {"cmd": "tee a.md <<'EOF'\nEnd with </tool_call>\nEOF"}
+        written = [{"role": "user", "content": "Write a.md"},
+                   {"type": "function_call", "name": "exec_command", "call_id": "1", "arguments": json.dumps(write)},
+                   {"type": "function_call_output", "call_id": "1", "output": "ok"}]
+        for options in ({}, {"tools": [SHELL], "input": "What is <tool_call>?"}, {"tools": [SHELL], "input": written}):
+            with self.subTest(options=options):
+                self.assertEqual(request(body(**options))[0], 200)
+                self.assertNotIn("stop_after_tag", self.mock.received[-1][2])
+
     def test_first_of_several_shell_calls_runs_even_when_a_later_one_is_cut(self):
-        shell = {"type": "function", "name": "exec_command", "parameters": {
-            "type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}
-        first = "<tool_call>\npwd\n</tool_call>"
+        first = SHELL_CALL
         for reply, reason, status in [(first + "\n<tool_call>\nls", "length", 200),
                                       ("<tool_call>\npwd\n<tool_call>\nls", "length", 502),
                                       ("<tool_call>\ncat <<EOF\n</tool_call>\n<tool_call>\nls", "length", 502),
                                       (first, "length", 502), (first[:-1], "length", 502)]:
             with self.subTest(reply=reply):
                 self.mock.reply, self.mock.finish = reply, reason
-                code, raw = request(body(tools=[shell]))
+                code, raw = request(body(tools=[SHELL]))
                 self.assertEqual(code, status, raw[:200])
                 if status == 200:
                     [call] = json.loads(raw)["output"]

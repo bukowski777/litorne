@@ -48,7 +48,7 @@ The first generation and any tool confirmation or retry share both limits. When 
 
 With tools enabled, Litorne subtracts the configured thinking cap from the output limit to size a reserve. It takes one quarter of that remainder, rounded down, up to 512 tokens. If that would leave fewer than 32 tokens in reserve, it sets aside nothing. With the default limit of 8,192 and any supported cap, the first pass can spend 7,680 tokens including reasoning, even if it ends up answering in prose. A second pass may use everything the first pass left unspent. Requests without tools or with `tool_choice: "none"` keep the full first-pass limit.
 
-Every route guards against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, ignoring the chunk ID and wall time that Codex adds, the bridge asks for a different action and rejects a third identical call. A cycle of two or three commands seen twice in a row with the same results is treated the same way. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
+Every route guards against repeated shell calls. If the last two consecutive serial calls to `exec_command`, `shell_command` or `shell` had matching arguments and identical results, ignoring the chunk ID and wall time that Codex adds, the bridge asks for a different action. A third identical call is never sent to the client. The work is often done by then, so the bridge asks once for a plain-text answer instead. It adds a line that says why the turn stopped, because the model may overstate what it did. The turn fails if the model still calls a tool, or if `tool_choice` requires a call. A cycle of two or three commands seen twice in a row with the same results is treated the same way. A new user message resets the check. Calls to `write_stdin` remain available. No history is kept on the server.
 
 The engine removes the private channel before sending text to the bridge. Only the final answer can request a tool. Hidden tokens, including the channel delimiters, count toward `max_output_tokens` and appear in `usage.output_tokens_details.reasoning_tokens` across both passes. If the budget runs out before an answer, the request fails. Keep private reasoning out of the history. Switching modes changes the prompt prefix and can reduce cache reuse.
 
@@ -58,10 +58,10 @@ When Gemma copies such a marker into function arguments or custom tool input, Li
 
 Starting with v0.2.1, authenticated `GET /v1/models` responses include an optional `X-Litorne-Session` header. This random identifier is constant for one bridge process and grants no access. The launcher uses it to scope the temporary path for sequential `--connect` clients. A new bridge starts a new scope. Standalone launches start a fresh engine and an isolated client as before.
 
-- Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. API clients supply their own instructions. The Codex model catalog is client-side.
+- Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. The tool rules follow the first of them, so put your constant instructions there and anything that changes, such as a date or a folder, in a later one. Fieldfare then reuses the longest possible prefix. API clients supply their own instructions. The Codex model catalog is client-side.
 - Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 8,192 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
 - `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.
-- Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported.
+- Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported. The bridge remembers one thing between requests, in memory: the tool rules last sent with a `prompt_cache_key` and the same messages up to the first user one. When Codex summarizes a long session, it sends all of them again without declaring any tool. Keeping those rules in the prompt spares Fieldfare from reading the whole conversation again. The reply cannot call a tool.
 
 `usage.input_tokens` counts the entire prompt. Its `input_tokens_details.cached_tokens` field counts the prefix reused by Fieldfare. When available, `timings.cache_n` and `timings.prompt_n` count reused and newly processed tokens respectively. If only `prompt_n` is available the bridge infers the cached count by subtraction. If neither counter is present it reports zero reuse. Inconsistent counts fail the request. For tool confirmation, the bridge sums each counter across both generations.
 
@@ -94,6 +94,16 @@ Codex owns transport, authentication, discovery, authorization and execution. Ea
 
 The model sees `mcp__documentation.search.v2`. The bridge looks up that exact identifier and emits a `function_call` with separate `namespace: "mcp__documentation"` and `name: "search.v2"`. Use these two fields for a named function selector and replay the returned item unchanged. Supply the actual result or error in a `function_call_output` with the matching `call_id`. Results are quoted as untrusted user data. Structured values are rendered as JSON, unsupported media parts are marked as omitted and text after 32 KiB is replaced with a truncation notice. The serial repetition guard also covers MCP functions, distinguishing servers and arguments.
 
+Next to a shell tool, the instructions ask for the name followed by its arguments, because Gemma drops the JSON envelope beside raw commands:
+
+```text
+<tool_call>
+mcp__documentation.search.v2{"query":"lavender"}
+</tool_call>
+```
+
+The arguments must be valid JSON. A call that starts with `mcp__` never reaches the shell, even when it is malformed. The form with `name` and `arguments` is still accepted, and it is the one requested when no shell tool is available.
+
 The model receives compact JSON with blank description lines and schema titles and examples removed. Trailing paragraphs shared verbatim by every enabled function on a server can appear once for that server. Validation uses the original schema. The bridge requires object parameters and supports properties, required fields, additional properties, arrays and items, types including nullable unions, enums, constants, numeric minima and maxima, string and array length bounds, `anyOf`, `oneOf`, `allOf` and acyclic local `#/$defs/NAME` references. Defaults are annotations and never fill in arguments. Validation has a depth limit of 16, up to 32 alternatives per combinator and 4096 schema visits per check. Remote or file references, `pattern` and unknown keywords exclude the affected MCP function. The prompt identifies incompatible functions when other tools remain. A required unavailable selection fails. Server readiness and schema compatibility are separate checks. Numeric comparisons use signed or unsigned 64-bit integers and double precision for floating-point JSON numbers. Use strings when exact decimal digits matter.
 
 ### Raw shell commands
@@ -108,15 +118,24 @@ EOF
 </tool_call>
 ```
 
-The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past shell calls are replayed in the same raw format, other calls as JSON with `name` before `arguments`. The bridge quotes each line of untrusted tool output with `> ` and escapes tool-call tags in the rendered copy. Only a shell status header can report a running session.
+The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past calls are replayed in the format that the instructions ask for. The bridge quotes each line of untrusted tool output with `> ` and escapes tool-call tags in the rendered copy. Only a shell status header can report a running session.
 
-If the model writes several raw commands at once, only the first complete one is returned. The others are dropped, since they were written before any result. Tags inside a here-document are file content. If generation hits the output limit, only an explicitly closed first raw call followed by a cut call can be returned from that pass.
+Two rules keep long shell results from filling the context:
+
+- `tee` prints the file it writes. When a result repeats a here-document of ten lines or more, that copy becomes `[done: tee printed the 84 lines of the command]`, or `[same 84 lines as in the command]` when the command failed. The comparison is exact, so errors, expanded variables and any other output stay visible.
+- A result is shown whole, or as a short extract of about 1,000 tokens from each end. The extract replaces a result that exceeds 10,000 Codex tokens or roughly half of the context, and one over 3,000 tokens that would leave too little room for the next reply. The bridge then suggests `grep -n`. For any file too long to fit in one reply, it also suggests replacing the exact text with a short Python script rather than writing the file again.
+
+Gemma sometimes starts to write such a file again anyway, which would lose a part of it. If it has read the file with `cat FILE`, the engine stops at `tee FILE <<` or `cat > FILE <<`, before any text. The bridge then asks for a targeted change, unless you wanted a short file instead. The second reply is free, so this is a reminder, not a lock. An answer that only quotes such a command ends with an error rather than looking complete. It does not cover other ways to write a file, it is off with Thinking, and it forgets the files read before Codex summarized the session.
+
+Gemma can also write over a file that it has not read, and invent its content. When a listing such as `ls` or `find` showed the file and no other command has named it, the bridge does not send `tee FILE <<` or `cat > FILE <<`. It asks Gemma to read the file first. The second reply is free here too.
+
+If the model writes several raw commands at once, only the first complete one is returned. The others are dropped, since they were written before any result. The [M5 engine profile](../optimizations/README.md) stops after the first call instead of writing on, unless the conversation already quotes this format or Thinking is on. Older engines ignore that option. Tags inside a here-document, between quotes or in a comment are text. When the engine stops at one of them, the bridge asks for the command again without that option. If generation hits the output limit, only an explicitly closed first raw call followed by a cut call can be returned from that pass.
 
 An opening `{` is reserved for JSON. For shell groups that start with `{` or ambiguous shell syntax, use a JSON function call with a `cmd` or `command` argument.
 
 When `exec_command` is declared, `write_stdin` is offered only after a result reports a running session, because Gemma otherwise uses it to write files.
 
-Litorne returns at most one validated call per turn. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Declared tools disabled by the selector, privilege overrides and blocked shell repetitions fail without a retry. With `none`, markup stays literal.
+Litorne returns at most one validated call per turn. The caller must enforce authorization, validate arguments and execute the function. `tool_choice` supports `auto`, `none`, `required` and a named tool. Declared tools disabled by the selector and privilege overrides fail without a retry. With `none`, markup stays literal.
 
 ### Malformed standalone calls
 

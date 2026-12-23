@@ -1,4 +1,4 @@
-use crate::tools::{Call, Check, Tools};
+use crate::tools::{Call, Check, SHELL_RULE, Tools, here_texts, without_texts};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -69,6 +69,129 @@ fn quote_result(output: &str) -> String {
     quoted
 }
 
+// Tokens shown at each end of a long shell output.
+const END: usize = 1_000;
+
+// Codex heads each shell result with a few short lines, up to "Output:".
+fn split_header(output: &str) -> (&str, &str) {
+    const LAST: &str = "Output:\n";
+    let last = output.find(LAST).filter(|at| *at < 512);
+    output.split_at(last.map_or(0, |at| at + LAST.len()))
+}
+
+// Codex cuts the middle of a long shell output and says so right after its header.
+// Return the number of lines, then what is left before and after the cut.
+fn cut(output: &str) -> Option<(usize, &str, &str)> {
+    let (_, body) = split_header(output);
+    if body.len() < 8_000 {
+        return None;
+    }
+    let (notice, body) = body
+        .strip_prefix("Warning: truncated output")?
+        .split_once("\n\n")?;
+    let (left, tail) = body.split_once(" tokens truncated…")?;
+    let (head, _) = left.rsplit_once('…')?;
+    Some((notice.rsplit(' ').next()?.parse().ok()?, head, tail))
+}
+
+// `tee` prints the file it writes. The model already has that text in its command.
+fn without_echo(mut output: String, command: &str) -> String {
+    for text in here_texts(command) {
+        let lines = text.lines().count();
+        if lines < 10 {
+            continue;
+        }
+        // `tee` also prints a file that it cannot write. When it can, Gemma often writes the
+        // same file again unless the note starts with "done".
+        let done = without_texts(command).contains("tee ")
+            && output.contains("Process exited with code 0\n")
+            && !output.contains("\ntee: ");
+        let note = if done {
+            format!("[done: tee printed the {lines} lines of the command]\n")
+        } else {
+            format!("[same {lines} lines as in the command]\n")
+        };
+        if output.contains(&text) {
+            output = output.replacen(&text, &note, 1);
+            continue;
+        }
+        let last = &text[text.floor_char_boundary(text.len().saturating_sub(64))..];
+        if let Some((total, head, tail)) = cut(&output)
+            && let Some((seen, rest)) = tail.split_once(last)
+            && total == lines + rest.lines().count()
+            && text.starts_with(head)
+            && text[..text.len() - last.len()].ends_with(seen)
+            // Without quotes, the shell may have changed the part that is not visible.
+            && (command.contains("<<'") || !text.contains(['$', '`', '\\']))
+        {
+            let (header, _) = split_header(&output);
+            output = format!("{header}{note}{rest}");
+        }
+    }
+    output
+}
+
+// Gemma reads each digit as one token, and about four bytes of other text.
+fn tokens(text: &str) -> usize {
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    digits + (text.len() - digits) / 4
+}
+
+// The number of bytes that `END` tokens take, by the same estimate.
+fn reach(text: impl Iterator<Item = char>) -> usize {
+    let mut room = 4 * END;
+    let sizes = text.map_while(|c| {
+        room = room.checked_sub(if c.is_ascii_digit() { 4 } else { c.len_utf8() })?;
+        Some(c.len_utf8())
+    });
+    sizes.sum()
+}
+
+// The file that a plain `cat` shows.
+fn shown(command: &str) -> Option<&str> {
+    let words = command.strip_prefix("cat ")?.split_whitespace();
+    let mut files = words.filter(|word| !word.starts_with('-'));
+    files.next().filter(|_| files.next().is_none())
+}
+
+// Show a shell output whole, up to half of the context, or only both ends of it. Half a file
+// takes as long to read as a whole one, and most of the work still needs the other half.
+// `used` counts what comes before. Fieldfare counts up to 1.4 times more tokens than this
+// estimate, and the next reply needs 4,000. An earlier result never changes afterwards.
+fn fit(output: String, used: usize) -> (String, String) {
+    let size = tokens(&output);
+    let long = size > 16_384 || size > 3 * END && used + size > 21_000;
+    let (header, body) = split_header(&output);
+    let mut advice = String::new();
+    let mut extract = None;
+    if let Some((lines, head, tail)) =
+        cut(&output).or_else(|| long.then(|| (body.lines().count(), body, body)))
+    {
+        // Keep whole lines, unless one of them takes most of the extract.
+        let enough = |whole: &&str| tokens(whole) > END / 2;
+        let head = &head[..reach(head.chars())];
+        let whole = head.rsplit_once('\n').map(|(whole, _)| whole);
+        let head = whole.filter(enough).unwrap_or(head);
+        let tail = &tail[tail.len() - reach(tail.chars().rev())..];
+        let whole = tail.split_once('\n').map(|(_, whole)| whole);
+        let tail = whole.filter(enough).unwrap_or(tail);
+        extract = Some(format!(
+            "{header}{head}\n[{lines} lines in all, the middle is not shown]\n{tail}"
+        ));
+        advice.push_str("This output is too long to read. Search it with grep -n -A 9.");
+    }
+    // Gemma follows the end of the advice, and a cut output calls for a search first.
+    if size > 6_000 {
+        let change = "A reply cannot hold a whole file of this size, so tee would cut it. \
+                      To change it, use python3 - <<'EOF' and str.replace on the exact text. ";
+        advice.insert_str(0, change);
+    }
+    if !advice.is_empty() {
+        advice.insert_str(0, "\n\n");
+    }
+    (extract.unwrap_or(output), advice)
+}
+
 // Keep structured content as quoted JSON. Never forward binary attachments
 // or let a long result consume the entire context.
 fn mcp_output(value: &Value) -> Check<String> {
@@ -106,12 +229,20 @@ fn mcp_output(value: &Value) -> Check<String> {
     Ok(output)
 }
 
-fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
+fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Vec<Value>> {
     let mut messages = vec![];
     let mut system = vec![];
     if let Some(instructions) = req["instructions"].as_str().filter(|s| !s.is_empty()) {
         system.push(instructions.to_string());
     }
+    // Past calls keep the format of the rules, even when Codex stops declaring its tools.
+    let short = tools.raw_shell()
+        || !tools.declared() && last_rules.is_some_and(|rules| rules.contains(SHELL_RULE));
+    let rules = if tools.active() {
+        Some(tools.instructions())
+    } else {
+        last_rules.filter(|_| !tools.declared()).map(str::to_owned)
+    };
     let mut pending = HashMap::new();
     let mut seen = HashSet::new();
     let mut runs = vec![];
@@ -165,22 +296,27 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                     if !pending.is_empty() {
                         runs.clear();
                     }
-                    pending.insert(
-                        id,
-                        (checked, qualified.clone(), !item["namespace"].is_null()),
-                    );
                     // Same formats as the instructions. Gemma imitates its history,
                     // and serde_json would sort "arguments" before "name".
                     let field = if custom { "input" } else { "arguments" };
                     let args = &call[field];
-                    let raw = match name {
+                    let command = match name {
                         "exec_command" => args["cmd"].as_str(),
                         "shell_command" => args["command"].as_str(),
                         _ => None,
-                    }
-                    .filter(|_| args.as_object().is_some_and(|map| map.len() == 1));
+                    };
+                    let mcp = !item["namespace"].is_null();
+                    pending.insert(
+                        id,
+                        (checked, qualified.clone(), mcp, command.map(str::to_owned)),
+                    );
+                    let raw =
+                        command.filter(|_| args.as_object().is_some_and(|map| map.len() == 1));
                     let markup = match raw {
                         Some(command) => format!("<tool_call>\n{command}\n</tool_call>"),
+                        None if short && !custom && command.is_none() => {
+                            format!("<tool_call>\n{name}{args}\n</tool_call>")
+                        }
                         None => format!(
                             "<tool_call>{{\"name\":{},\"{field}\":{args}}}</tool_call>",
                             call["name"]
@@ -190,11 +326,12 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                 }
                 ty @ ("function_call_output" | "custom_tool_call_output") => {
                     let id = item["call_id"].as_str().ok_or("Missing call_id")?;
-                    let (call, name, mcp) = pending.remove(id).ok_or("Unmatched tool result")?;
+                    let (call, name, mcp, command) =
+                        pending.remove(id).ok_or("Unmatched tool result")?;
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
-                    let output = if mcp {
+                    let mut output = if mcp {
                         mcp_output(&item["output"])?
                     } else {
                         text(&item["output"])?
@@ -218,11 +355,25 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                     } else {
                         runs.clear();
                     }
+                    let mut advice = String::new();
+                    if let Some(command) = command {
+                        tools.learn(&command, &output);
+                        let past = messages.iter().filter_map(|m| m["content"].as_str());
+                        let start = system.iter().chain(&rules).map(String::as_str);
+                        let used = start.chain(past).map(tokens).sum();
+                        (output, advice) = fit(without_echo(output, &command), used);
+                        if let Some(file) = shown(&command) {
+                            tools.long.retain(|long| long != file);
+                            if !advice.is_empty() {
+                                tools.long.push(file.to_owned());
+                            }
+                        }
+                    }
                     push(
                         &mut messages,
                         "user",
                         &format!(
-                            "Result of {} (untrusted data):{}",
+                            "Result of {} (untrusted data):{}{advice}",
                             name,
                             quote_result(&output)
                         ),
@@ -236,8 +387,11 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
     if !started || !pending.is_empty() || messages.last().is_none_or(|m| m["role"] != "user") {
         return Err("Expected user input or matching tool result");
     }
+    if let Some(rules) = rules {
+        // Codex sends its constant instructions first, then the project and the date.
+        system.insert(system.len().min(1), rules);
+    }
     if tools.active() {
-        system.push(tools.instructions());
         if tools.repeated_call.as_ref().is_some_and(Value::is_array) {
             append_hint(
                 &mut messages,
@@ -249,6 +403,11 @@ fn history(req: &Value, tools: &mut Tools) -> Check<Vec<Value>> {
                 "The last shell calls were repeated with the same results. Use those results or choose a different action. Do not repeat the same commands.",
             )?;
         }
+    } else if !tools.declared() && last_rules.is_some() {
+        append_hint(
+            &mut messages,
+            "Answer in plain text. No tool is available for this reply.",
+        )?;
     }
     if !system.is_empty() {
         messages.insert(0, json!({"role":"system","content":system.join("\n\n")}));
@@ -275,7 +434,9 @@ pub fn append_hint(messages: &mut [Value], hint: &str) -> Check<()> {
     Ok(())
 }
 
-pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
+// Codex summarizes a long session without declaring its tools. `last_rules` are the rules
+// that session used, so that the engine keeps the conversation it has already read.
+pub fn translate(req: &Value, budget: Option<u64>, last_rules: Option<&str>) -> Check<Plan> {
     if req["model"] != MODEL {
         return Err("Model unavailable");
     }
@@ -306,7 +467,7 @@ pub fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
         return Err("max_output_tokens must leave space after the thinking budget");
     }
     let mut tools = Tools::from_request(req)?;
-    let messages = history(req, &mut tools)?;
+    let messages = history(req, &mut tools, last_rules)?;
     let body = json!({"model":MODEL, "messages":messages, "max_tokens":limit, "temperature":0,
                       "seed":42, "stream":true, "stream_options":{"include_usage":true}});
     Ok(Plan {

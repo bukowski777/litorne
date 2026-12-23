@@ -11,7 +11,7 @@ Review `--backend` before use. The launcher script itself starts with your accou
 | Fieldfare | A separate executable. The example pins its SHA-256, loads the configured files and accepts connections on `127.0.0.1:18086`. A replacement backend must provide its own confinement. |
 | Rust bridge | Accepts direct loopback requests on `127.0.0.1:18087` and connects only to Fieldfare. It rejects browser-origin headers, unexpected hosts, compressed requests, missing keys and request bodies over 1 MiB. |
 | Codex client | Uses a temporary home and model profile. The launcher disables approval requests and omits the skill catalog from the prompt. Startup update checks, analytics, web search, hooks, plugins and secondary agents are disabled for the session. |
-| Codex tools | Codex applies a per-client filesystem policy. Commands are read-only by default. An explicit `--workspace-write` allows changes in the current project. Command networking stays disabled. The bridge validates tool calls and never executes commands. |
+| Codex tools | Codex applies a per-client filesystem policy. The prompt only sums it up in a few sentences. Commands are read-only by default. An explicit `--workspace-write` allows changes in the current project. Command networking stays disabled. The bridge validates tool calls and never executes commands. |
 
 The launcher generates distinct credentials for the engine and the client. A user-supplied `LITORNE_API_KEY` is needed only for `--serve` and `--connect`. Do not put keys in command arguments, screenshots, issue reports or shell history. Keep both ports private. Never expose them through a tunnel, proxy or port forward.
 

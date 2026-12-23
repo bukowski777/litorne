@@ -1,7 +1,11 @@
 use crate::events::{Events, Retry};
-use crate::request::{MODEL, translate};
-use crate::tools::{CallError, Tools};
+use crate::request::{MODEL, Plan};
+use crate::tools::{CallError, Check, Tools};
 use serde_json::{Value, json};
+
+fn translate(req: &Value, budget: Option<u64>) -> Check<Plan> {
+    crate::request::translate(req, budget, None)
+}
 
 fn base() -> Value {
     json!({"model": MODEL, "input":"Hello", "tools": [{
@@ -277,6 +281,7 @@ async fn sum_cached_and_processed_input_across_tool_confirmation() {
             &fieldfare_usage(120, 8),
             &fieldfare_timings(120, 75, 8),
         )
+        .await
         .unwrap();
     let response = events
         .finish(
@@ -371,6 +376,7 @@ async fn sum_inferred_legacy_cache_across_tool_confirmation() {
             &fieldfare_usage(120, 8),
             &json!({"prompt_n":45,"predicted_n":8,"predicted_per_second":70}),
         )
+        .await
         .unwrap();
     let response = events
         .finish(
@@ -613,6 +619,9 @@ fn raw_shell_commands_pass_through_the_same_checks_as_json() {
         "<tool_call>\ncat > a <<'EOF'\npartial",
         "<tool_call>\n</tool_call>",
         "<tool_call>\npwd\n</tool_call> done",
+        "<tool_call>\ngrep -rn '</tool_call>",
+        // The engine stops at this tag. Running half of the command could lose a file.
+        "<tool_call>\nmv a.md a.bak # holds </tool_call>",
         "<tool_call>\npwd\n</tool_call> done\n<tool_call>\nls\n</tool_call>",
     ] {
         assert!(matches!(tools.parse(raw), Err(CallError::Malformed(_))));
@@ -623,6 +632,33 @@ fn raw_shell_commands_pass_through_the_same_checks_as_json() {
         ("pwd\n</tool_call>\n<tool_call>\nls\n</tool_call>", "pwd"),
         ("pwd</tool_call><tool_call>\nls", "pwd"),
         ("pwd\n<tool_call>\nls\n</tool_call>", "pwd"),
+        // The shell explains a missing quote better than a retry.
+        ("echo \"a\n</tool_call>", "echo \"a"),
+        // A quoted or commented tag is text.
+        (
+            "grep -rn '</tool_call>' src\n</tool_call>",
+            "grep -rn '</tool_call>' src",
+        ),
+        (
+            "# Where is it?\ngrep -rn '</tool_call>' src\n</tool_call>",
+            "# Where is it?\ngrep -rn '</tool_call>' src",
+        ),
+        (
+            "rm a.md;# holds </tool_call>\nmv b.md a.md\n</tool_call>",
+            "rm a.md;# holds </tool_call>\nmv b.md a.md",
+        ),
+        (
+            "mv a.md a.bak # holds </tool_call>\nls\n</tool_call>",
+            "mv a.md a.bak # holds </tool_call>\nls",
+        ),
+        (
+            "tee a <<'EOF' # note\nb\nEOF\n</tool_call>",
+            "tee a <<'EOF' # note\nb\nEOF",
+        ),
+        (
+            "python3 -c \"\nprint(\\\"</tool_call>\\\")\n\"</tool_call>",
+            "python3 -c \"\nprint(\\\"</tool_call>\\\")\n\"",
+        ),
         (&format!("{write}\n</tool_call>"), write),
         (
             &format!("{write}\n</tool_call>\n<tool_call>\nls\n</tool_call>"),
@@ -814,6 +850,61 @@ fn mcp_selects_exact_declared_functions() {
 }
 
 #[test]
+fn functions_next_to_a_shell_are_a_name_and_its_arguments() {
+    let short = "<tool_call>\nNAME{\"KEY\":\"VALUE\"}\n</tool_call>";
+    let long = "<tool_call>{\"name\":\"NAME\"";
+    let mut r = catalog();
+    let rules = Tools::from_request(&r).unwrap().instructions();
+    assert!(rules.contains(long) && !rules.contains(short));
+    let schema = |key: &str| json!({"type":"object","properties":{key:{"type":"string"}},"required":[key],"additionalProperties":false});
+    r["tools"][1]["tools"][0]["parameters"] = schema("q");
+    let shell = json!({"name":"exec_command","type":"function","parameters":schema("cmd")});
+    r["tools"].as_array_mut().unwrap().push(shell);
+    let t = Tools::from_request(&r).unwrap();
+    let rules = t.instructions();
+    assert!(rules.contains(short) && !rules.contains(long));
+    let parse = |body: &str| t.parse(&format!("<tool_call>\n{body}\n</tool_call>"));
+    let call = parse("mcp__a.find.v2-x {\"q\":\"a}\nb\"}").unwrap();
+    assert_eq!(call.namespace.as_deref(), Some("mcp__a"));
+    assert_eq!(call.name, "find.v2-x");
+    let args: Value = serde_json::from_str(&call.data).unwrap();
+    assert_eq!(args, json!({"q":"a}\nb"}));
+    // None of these may reach the shell.
+    assert!(matches!(parse("mcp__a.find.v2-x{q: \"a\"}"),
+        Err(CallError::Malformed(problem)) if problem.contains("double quotes")));
+    for body in [
+        "mcp__a.find.v2-x{\"q\":\"a\"",
+        "mcp__a.find.v2-x q=`id`",
+        "mcp__a.find.v2-x",
+    ] {
+        assert!(matches!(parse(body), Err(CallError::Malformed(_))));
+    }
+    let find = "mcp__a.find.v2-x{\"q\":\"a\"}\n</tool_call>";
+    assert!(parse(&format!("{find} done")).is_err());
+    assert!(parse(&format!("{find}\n<tool_call>\nls")).is_ok());
+    assert!(matches!(parse("mcp__a.nope{}"), Err(CallError::Unknown)));
+    assert!(parse("mcp__a.find.v2-x{\"q\":1}").is_err());
+    for command in ["awk '{print $1}' a.txt", "find . -exec echo {} +"] {
+        assert_eq!(parse(command).unwrap().name, "exec_command");
+    }
+    r["input"] = json!([
+        {"role":"user","content":"Find it"},
+        {"type":"function_call","call_id":"1","namespace":"mcp__a","name":"find.v2-x","arguments":"{\"q\": \"b\"}"},
+        {"type":"function_call_output","call_id":"1","output":"ok"}
+    ]);
+    let plan = translate(&r, None).unwrap();
+    let past = &plan.body["messages"][2]["content"];
+    assert_eq!(
+        past,
+        "<tool_call>\nmcp__a.find.v2-x{\"q\":\"b\"}\n</tool_call>"
+    );
+    // Codex summarizes without declaring its tools. The engine must see the same text.
+    r.as_object_mut().unwrap().remove("tools");
+    let summary = crate::request::translate(&r, None, Some(&rules)).unwrap();
+    assert_eq!(&summary.body["messages"][2]["content"], past);
+}
+
+#[test]
 fn mcp_rejects_collisions_limits_and_invalid_names() {
     let mut r = catalog();
     r["tools"][2]["name"] = "mcp__a".into();
@@ -864,7 +955,7 @@ fn mcp_repeat_guard_is_scoped_to_the_function_and_turn() {
     }
     let raw = r#"<tool_call>{"name":"mcp__a.find.v2-x","arguments":{}}</tool_call>"#;
     let t = translate(&r, None).unwrap().tools;
-    assert!(matches!(t.parse(raw), Err(CallError::Blocked(_))));
+    assert!(matches!(t.parse(raw), Err(CallError::Repeated(_))));
     assert!(t.parse(&raw.replace("mcp__a", "mcp__b")).is_ok());
     r["input"]
         .as_array_mut()
@@ -906,4 +997,204 @@ fn mcp_resource_text_is_quoted_and_binary_is_omitted() {
     assert!(result.contains("> passage"));
     assert!(!result.contains("<tool_call>"));
     assert!(!result.contains("private-"));
+}
+
+fn shell_run(command: &str, output: &str) -> Value {
+    json!({"model":MODEL, "tools":[
+        {"type":"function","name":"exec_command","parameters":{"type":"object"}}
+    ], "input":[
+        {"role":"user","content":"write"},
+        {"type":"function_call","name":"exec_command","call_id":"c",
+         "arguments":json!({"cmd":command}).to_string()},
+        {"type":"function_call_output","call_id":"c","output":output}
+    ]})
+}
+
+fn shell_result(command: &str, output: &str) -> String {
+    let plan = translate(&shell_run(command, output), None).unwrap();
+    plan.body["messages"][3]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_file_just_written_is_not_read_again() {
+    let file: String = (1..=12)
+        .map(|n| format!("ligne {n} {}… {n}\n", "x".repeat(900)))
+        .collect();
+    let head = "Process exited with code 0\nOutput:\n";
+    let write = format!("tee a.py <<'EOF'\n{file}EOF\npython3 -m unittest");
+    let result = shell_result(&write, &format!("{head}{file}FAILED (failures=1)\n"));
+    assert!(!result.contains("ligne 1"));
+    let done = "> [done: tee printed the 12 lines of the command]\n";
+    assert!(result.contains(&format!("{done}> FAILED (failures=1)")));
+    // Codex cuts the middle of a long output. Both ends still match.
+    let (start, end) = (&file[..5_000], &file[file.len() - 5_000..]);
+    let cut = format!(
+        "{head}Warning: truncated output (original token count: 9)\n\
+         Total output lines: 12\n\n{start}…5 tokens truncated…{end}"
+    );
+    let result = shell_result(&write, &cut);
+    assert!(result.contains(done));
+    assert!(result.contains("> Process exited with code 0\n"));
+    assert!(!result.contains("ligne") && !result.contains("truncated"));
+    // Printing a text that mentions `tee` writes nothing.
+    let print = format!("cat <<'EOF'\nsudo tee /etc/hosts\n{file}EOF");
+    let result = shell_result(&print, &format!("{head}sudo tee /etc/hosts\n{file}"));
+    assert!(result.contains("> [same 13 lines as in the command]\n"));
+    // Any difference stays visible: a refused write, an expanded variable, another file.
+    // `tee` still prints the file when it cannot write it.
+    for code in [0, 1] {
+        let error = "tee: a.py: Operation not permitted\n";
+        let refused = format!("Process exited with code {code}\nOutput:\n{error}{file}");
+        let result = shell_result(&write, &refused);
+        let note = "> [same 12 lines as in the command]\n";
+        assert!(result.contains(&format!("> {error}{note}")));
+    }
+    for (command, output) in [
+        (write.clone(), file.replace("ligne 7", "ligne 8")),
+        (write.clone(), cut.replace("ligne 1 ", "ligne 0 ")),
+        // Something else was printed inside the part that Codex removed.
+        (write.clone(), cut.replace("lines: 12", "lines: 40")),
+        (
+            format!("tee a.py <<EOF\n{file}$HOME\nEOF"),
+            format!("{file}/Users/x\n"),
+        ),
+        // The shell may have changed the part that Codex removed.
+        (
+            write.replace("'EOF'", "EOF").replace("ligne 7", "$7"),
+            cut.clone(),
+        ),
+        ("cat a.py".to_owned(), file.clone()),
+    ] {
+        assert!(shell_result(&command, &output).contains("ligne 12"));
+    }
+    // A short file costs less than the doubt.
+    let result = shell_result("tee b <<'EOF'\nun\ndeux\nEOF", "un\ndeux\n");
+    assert!(result.contains("> un\n> deux"));
+}
+
+#[test]
+fn a_shell_output_is_shown_whole_or_as_a_short_extract() {
+    let header = "Process exited with code 0\nOutput:\n";
+    let code = |n: usize| -> String { (1..=n).map(|_| "    return montant - remise\n").collect() };
+    let numbers: String = (1000..6000).map(|n| format!("{n};{n}\n")).collect();
+    let cut = format!(
+        "{header}Warning: truncated output (original token count: 12000)\nTotal output lines: 1800\n\n\
+         first\n{}…2000 tokens truncated…{}last\n",
+        code(700),
+        code(700)
+    );
+    // Gemma reads each digit as one token. This file would fill the context.
+    let whole = format!("{header}first\n{numbers}last\n");
+    for (output, lines) in [(cut, "1800 lines"), (whole, "5002 lines")] {
+        let result = shell_result("cat a.log", &output);
+        assert!(result.len() < 10_000, "{}", result.len());
+        assert!(result.contains("> Process exited with code 0\n> Output:\n> first\n"));
+        assert!(result.contains(lines) && result.contains("> last\n"));
+        assert!(!result.contains("truncated"));
+        let (quoted, advice) = result.rsplit_once("\n\n").unwrap();
+        assert!(
+            advice.contains("grep -n")
+                && advice.contains("str.replace")
+                && !quoted.contains("grep")
+        );
+    }
+    // One file that fits is worth reading, even if a reply cannot hold it.
+    let result = shell_result("cat a.py", &format!("{header}{}", code(1200)));
+    assert_eq!(result.matches("montant").count(), 1200);
+    assert!(result.contains("str.replace") && !result.contains("grep"));
+    let result = shell_result("cat a.py", &format!("{header}{}", code(300)));
+    assert!(result.ends_with("remise\n> "));
+    // An endless line has no whole line to keep.
+    let long = "7".repeat(30_000);
+    for (text, lines) in [
+        (long.clone(), "1 lines"),
+        (format!("/*! app */\n{long}\n"), "2 lines"),
+    ] {
+        let result = shell_result("cat a.js", &format!("{header}{text}"));
+        assert!((2_000..3_000).contains(&result.len()) && result.contains(lines));
+    }
+    // The text of a file is not a Codex header.
+    let notice = "Warning: truncated output (original token count: 9)\nTotal output lines: 5\n\n\
+                  a…5 tokens truncated…b";
+    for text in [format!("note\n{notice}"), notice.to_owned()] {
+        let result = shell_result("cat a.log", &format!("{header}{text}"));
+        assert!(result.ends_with("a…5 tokens truncated…b"));
+    }
+    let late = format!("{}Output:\n{long}", code(1200));
+    assert!(shell_result("cat a.log", &late).len() < 10_000);
+}
+
+#[test]
+fn a_long_session_keeps_room_for_the_next_reply() {
+    let file = "    return montant - remise\n".repeat(1_700);
+    let mut r = shell_run("cat a.py", &file);
+    let first = translate(&r, None).unwrap().body["messages"].clone();
+    let again = [
+        json!({"type":"function_call","name":"exec_command","call_id":"d","arguments":"{\"cmd\":\"cat a.py\"}"}),
+        json!({"type":"function_call_output","call_id":"d","output":file}),
+        json!({"type":"function_call","name":"exec_command","call_id":"e","arguments":"{\"cmd\":\"cat b.py\"}"}),
+        json!({"type":"function_call_output","call_id":"e","output":"    return montant - remise\n".repeat(300)}),
+    ];
+    r["input"].as_array_mut().unwrap().extend(again);
+    let plan = translate(&r, None).unwrap();
+    let messages = plan.body["messages"].as_array().unwrap();
+    let lines = |n: usize| {
+        let text = messages[n]["content"].as_str().unwrap();
+        (text.matches("montant").count(), text.contains("grep -n"))
+    };
+    // The engine keeps what it has already read.
+    assert_eq!(&messages[..4], &first.as_array().unwrap()[..]);
+    assert_eq!(lines(3), (1_700, false));
+    let (seen, advice) = lines(5);
+    assert!(seen < 300 && advice);
+    assert_eq!(lines(7), (300, false));
+    // A short table of numbers weighs as much as a long source file.
+    r["input"][6]["output"] = "12345678;12345678\n".repeat(600).into();
+    let plan = translate(&r, None).unwrap();
+    let table = plan.body["messages"][7]["content"].as_str().unwrap();
+    assert!(table.contains("600 lines") && table.len() < 3_000);
+}
+
+#[test]
+fn tool_rules_precede_what_changes_between_projects() {
+    let mut r = replay();
+    r["input"].as_array_mut().unwrap().splice(
+        0..0,
+        [
+            json!({"type":"message","role":"developer","content":"base"}),
+            json!({"type":"message","role":"developer","content":"Folder: /a"}),
+        ],
+    );
+    let plan = translate(&r, None).unwrap();
+    let expected = format!("base\n\n{}\n\nFolder: /a", plan.tools.instructions());
+    assert_eq!(plan.body["messages"][0]["content"], expected);
+}
+
+#[test]
+fn a_summary_request_keeps_the_prompt_already_in_the_cache() {
+    let mut r = replay();
+    r["instructions"] = "base".into();
+    let last = translate(&r, None).unwrap();
+    let rules = last.tools.instructions();
+    r["tools"] = json!([]);
+    r["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"Summarize"}));
+    let plan = crate::request::translate(&r, None, Some(&rules)).unwrap();
+    let (before, after) = (&last.body["messages"], &plan.body["messages"]);
+    for i in 0..3 {
+        assert_eq!(before[i], after[i]);
+    }
+    let end = after[3]["content"].as_str().unwrap();
+    assert!(end.starts_with(before[3]["content"].as_str().unwrap()));
+    assert!(end.contains("Summarize") && end.ends_with("No tool is available for this reply."));
+    assert!(!plan.tools.active());
+    // A request with its own tools never takes the rules of another one.
+    r["tools"] = base()["tools"].clone();
+    let own = crate::request::translate(&r, None, Some("stale")).unwrap();
+    assert!(!own.body.to_string().contains("stale"));
 }

@@ -133,8 +133,10 @@ class Permissions(protocol.LocalBridge):
             first, second = [req["messages"][0] for _, _, req in self.mock.received]
             self.assertEqual(first["role"], "system")
             self.assertTrue(first == second, "The system prompt changed across fresh clients")
-            for omitted in ("require_escalated", "Available skills", "SKILL.md"):
-                self.assertNotIn(omitted, first["content"])
+            for omitted in ("require_escalated", "Available skills", "SKILL.md",
+                            "<permissions instructions>", "<environment_context>"):
+                self.assertNotIn(omitted, str(self.mock.received[0][2]["messages"]))
+            self.assertIn(json.dumps(str(project.resolve()), ensure_ascii=False), first["content"])
 
     def test_write_then_default_on_the_same_server(self):
         with http.server.HTTPServer(("127.0.0.1", 0), Witness) as witness:

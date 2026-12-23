@@ -139,13 +139,28 @@ def session_catalog(home, workspace_write):
             "Use the declared tools to make requested edits, then verify the result. "
             "Do not touch protected paths or use the network."
         )
-    catalog["models"][0]["base_instructions"] += (
-        "\nFor exec_command, copy this exact format, changing only the command:\n"
-        '<tool_call>{"name":"exec_command","arguments":{"cmd":"pwd"}}</tool_call>'
-    )
     path = home / "gemma4.json"
     path.write_text(json.dumps(catalog), encoding="utf-8")
     return path
+
+
+def session_facts(workspace_write):
+    """Codex repeats these limits as 1,300 tokens of paths. Put what changes last, for the KV cache."""
+    if workspace_write:
+        access, question = "can change files in this project and in $TMPDIR, except .git and .agents.", " or change it"
+    else:
+        # A bare refusal is not enough: Gemma then claims a change that the sandbox denied.
+        access, question = ("cannot change any file: this session is read-only. When asked for a change, do not "
+                            "write it: show it, and say that applying it needs a restart with --workspace-write."), ""
+    return (
+        f"Commands run in a macOS sandbox without network. They {access} They cannot read .env files, "
+        ".ssh, .aws or .codex. Access cannot be extended: never ask for it.\n"
+        f"Shell: zsh. Date: {time.strftime('%Y-%m-%d')}. "
+        # Quoted, so that a folder name stays a name.
+        f"Project folder: {json.dumps(str(Path.cwd()), ensure_ascii=False)}\n"
+        # Without it, Gemma sometimes replaces a file that it has not read.
+        f"Before you answer about this project{question}, run ls and read the code concerned."
+    )
 
 
 def client_home(stack, session, workspace_write):
@@ -323,6 +338,8 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         f"permissions.{profile}.filesystem=" + filesystem,
         f"permissions.{profile}.network.enabled=false",
         'approval_policy="never"', "skills.include_instructions=false",
+        "include_permissions_instructions=false", "include_environment_context=false",
+        "developer_instructions=" + json.dumps(session_facts(workspace_write), ensure_ascii=False),
         "analytics.enabled=false", "check_for_update_on_startup=false", 'web_search="disabled"',
         'cli_auth_credentials_store="file"', 'mcp_oauth_credentials_store="file"',
         'shell_environment_policy.inherit="core"', "allow_login_shell=false",
