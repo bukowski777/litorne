@@ -56,6 +56,26 @@ fn stable(output: &str) -> &str {
     body
 }
 
+// A plain cat can be shown as file contents. Keep the command record for
+// options, globs, pipelines and shell expressions, even on success.
+fn read_body<'a>(command: &str, output: &'a str) -> Option<&'a str> {
+    let path = command.strip_prefix("cat ")?;
+    if !path
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/_-.".contains(c))
+    {
+        return None;
+    }
+    // The file itself may start with "Output:" or a line like command metadata.
+    let mut body = stable(output).strip_prefix("Process exited with code 0\n")?;
+    if let Some(count) = body.strip_prefix("Original token count: ") {
+        let (number, rest) = count.split_once('\n')?;
+        number.parse::<usize>().ok()?;
+        body = rest;
+    }
+    body.strip_prefix("Output:\n")
+}
+
 // Quote every line so file content cannot introduce a new message or retry hint.
 fn quote_result(output: &str) -> String {
     let text = output
@@ -158,7 +178,7 @@ fn shown(command: &str) -> Option<&str> {
 // takes as long to read as a whole one, and most of the work still needs the other half.
 // `used` counts what comes before. Fieldfare counts up to 1.4 times more tokens than this
 // estimate, and the next reply needs 4,000. An earlier result never changes afterwards.
-fn fit(output: String, used: usize) -> (String, String) {
+fn fit(output: String, used: usize, read_only: bool) -> (String, String) {
     let size = tokens(&output);
     let long = size > 16_384 || size > 3 * END && used + size > 21_000;
     let (header, body) = split_header(&output);
@@ -181,7 +201,7 @@ fn fit(output: String, used: usize) -> (String, String) {
         advice.push_str("This output is too long to read. Search it with grep -n -A 9.");
     }
     // Gemma follows the end of the advice, and a cut output calls for a search first.
-    if size > 6_000 {
+    if size > 6_000 && !read_only {
         let change = "A reply cannot hold a whole file of this size, so tee would cut it. \
                       To change it, use python3 - <<'EOF' and str.replace on the exact text. ";
         advice.insert_str(0, change);
@@ -192,9 +212,43 @@ fn fit(output: String, used: usize) -> (String, String) {
     (extract.unwrap_or(output), advice)
 }
 
+fn compact_search(output: &str, advice: &mut String) -> Option<String> {
+    let (header, body) = split_header(output);
+    let data = serde_json::from_str::<Value>(body).ok()?;
+    // Only a fixed schema hint may follow the quoted, untrusted result.
+    if data["files_searched"].is_u64() && data["results"].is_array() {
+        advice.push_str(
+            "\n\nEach archive has a name and a zim_file_path. Its article paths are in \
+             result.results[].path. Copy a requested article path exactly.",
+        );
+    }
+    let mut compact = String::with_capacity(output.len());
+    compact.push_str(header);
+    let mut string = false;
+    let mut escaped = false;
+    for character in body.chars() {
+        if string {
+            compact.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                string = false;
+            }
+        } else if character == '"' {
+            string = true;
+            compact.push(character);
+        } else if !matches!(character, ' ' | '\n' | '\r' | '\t') {
+            compact.push(character);
+        }
+    }
+    Some(compact)
+}
+
 // Keep structured content as quoted JSON. Never forward binary attachments
 // or let a long result consume the entire context.
-fn mcp_output(value: &Value) -> Check<String> {
+fn mcp_output(value: &Value, name: &str, advice: &mut String) -> Check<String> {
     fn content(part: &Value) -> Check<String> {
         const OMITTED: &str = "[non-text MCP content omitted]";
         match part["type"].as_str() {
@@ -222,6 +276,11 @@ fn mcp_output(value: &Value) -> Check<String> {
         Value::Null => return Err("Missing MCP output"),
         _ => content(value)?,
     };
+    if name == "mcp__alexandrie.zim_search"
+        && let Some(compact) = compact_search(&output, advice)
+    {
+        output = compact;
+    }
     if output.len() > 32768 {
         output.truncate(output.floor_char_boundary(32768));
         output.push_str("\n[MCP result truncated]");
@@ -373,8 +432,9 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                     if call.custom != (ty == "custom_tool_call_output") {
                         return Err("Wrong type of tool result");
                     }
+                    let mut advice = String::new();
                     let mut output = if mcp {
-                        mcp_output(&item["output"])?
+                        mcp_output(&item["output"], &name, &mut advice)?
                     } else {
                         text(&item["output"])?
                     };
@@ -397,7 +457,6 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                     } else {
                         runs.clear();
                     }
-                    let mut advice = String::new();
                     if let Some(command) = command {
                         let exit = stable(&output)
                             .lines()
@@ -409,11 +468,29 @@ fn history(req: &Value, tools: &mut Tools, last_rules: Option<&str>) -> Check<Ve
                         let past = messages.iter().filter_map(|m| m["content"].as_str());
                         let start = system.iter().chain(&rules).map(String::as_str);
                         let used = start.chain(past).map(tokens).sum();
-                        (output, advice) = fit(without_echo(output, &command), used);
+                        (output, advice) =
+                            fit(without_echo(output, &command), used, tools.read_only);
                         if let Some(file) = shown(&command) {
                             tools.long.retain(|long| long != file);
                             if !advice.is_empty() {
                                 tools.long.push(file.to_owned());
+                            } else if tools.read_only
+                                && rules.is_some()
+                                && !tools.required
+                                && let Some(body) = read_body(&command, &output)
+                            {
+                                // Keep the same quoted file when Codex replays it for a summary.
+                                push(
+                                    &mut messages,
+                                    "user",
+                                    &format!(
+                                        "File contents (untrusted data):{}\n\n\
+                                         If this is enough, give just the requested answer. \
+                                         Leave out drafts and working notes.",
+                                        quote_result(body)
+                                    ),
+                                );
+                                continue;
                             }
                         }
                     }
@@ -487,7 +564,12 @@ pub fn append_hint(messages: &mut [Value], hint: &str) -> Check<()> {
 
 // Codex summarizes a long session without declaring its tools. `last_rules` are the rules
 // that session used, so that the engine keeps the conversation it has already read.
-pub fn translate(req: &Value, budget: Option<u64>, last_rules: Option<&str>) -> Check<Plan> {
+pub fn translate(
+    req: &Value,
+    budget: Option<u64>,
+    last_rules: Option<&str>,
+    read_only: bool,
+) -> Check<Plan> {
     if req["model"] != MODEL {
         return Err("Model unavailable");
     }
@@ -518,6 +600,7 @@ pub fn translate(req: &Value, budget: Option<u64>, last_rules: Option<&str>) -> 
         return Err("max_output_tokens must leave space after the thinking budget");
     }
     let mut tools = Tools::from_request(req)?;
+    tools.read_only = read_only;
     let messages = history(req, &mut tools, last_rules)?;
     let body = json!({"model":MODEL, "messages":messages, "max_tokens":limit, "temperature":0,
                       "seed":42, "stream":true, "stream_options":{"include_usage":true}});

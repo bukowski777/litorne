@@ -22,7 +22,21 @@ Ask it to explain a project, fix a bug or write tests. Gemma 4 works locally, wi
   <sub>Real session, simplified display.</sub>
 </p>
 
-**43 of 48 coding runs succeeded, half of them in under 4 seconds**, on a 24 GB M5 Pro. On a 32 GB M5, v0.5.0 measured a median of **86.40 tokens/s without MCP** and **75.24 tokens/s with Alexandrie enabled**. [See the measurements](docs/benchmark.md#v050-throughput-on-a-32-gb-m5)
+## Testing v0.6.0
+
+**Experimental review branch.** [v0.5.2](https://github.com/bukowski777/litorne/releases/tag/v0.5.2) remains the latest release. Start with the [open problem and reproduction steps](docs/experiments.md#point-de-reprise) in French or the [M5 measurements](docs/benchmark.md#v060-on-a-32-gb-m5) in English.
+
+**Ask for one read and get one read.** On a 32 GB M5, Codex ran exactly the requested command on **8/8 Python tickets**, up from **0/8** with v0.5.2. Each turn took less than 90 seconds including checks. Server startup and warm-up are excluded.
+
+**Seven usable answers out of eight.** Gemma repeated itself while writing the SSE parser. Litorne reported a failed turn after 85.77 s. Five modules passed every test. **53 of 64 planned cases passed**, with 56 executed. JSON merge and CSV invoices still have errors. These eight examples also helped us tune the instructions. Results can vary on another run.
+
+Read-only remains the default. The launcher no longer requires a directory listing. Multiple reads still work. Codex enforces shell permissions. Use `--workspace-write` to apply changes in the project. Separately enabled MCP servers retain their own permissions.
+
+**Faster follow-up reads in an earlier build.** With the optional [M5 profile](optimizations/README.md), a second lookup after a long file took **2.07 s instead of 2.68 s** in the median. The engine can restore matching system instructions after a long read evicts them. Across three pairs, the full sequence took 16.06 s instead of 17.70 s in the median. The long read itself took 0.10 s more.
+
+The bridge also used **13.6% fewer input tokens** across four recorded Alexandrie searches. Gemma returned the requested article path in all four cases, up from two. We used those examples to tune the formatting.
+
+[Python tickets and M5 measurements](docs/benchmark.md#v060-on-a-32-gb-m5) · [Detailed results in French](docs/experiments.md)
 
 ## Is it for you?
 
@@ -81,7 +95,7 @@ shasum -a 256 "$server" | cut -d ' ' -f 1 > "$runtime/server.sha256"
 ./examples/fieldfare --check
 ```
 
-To get the speed we measured, build the [M5 profile](optimizations/README.md) next.
+**Upgrading from v0.5.2?** Update the launcher and rebuild the bridge for the read-only and Alexandrie changes. For cache restoration, rebuild the [optional M5 profile](optimizations/README.md) and check the new server pin. Reuse the existing model and drafter. Keep the same server running with [`--serve` and `--connect`](docs/api.md).
 
 ## Use
 

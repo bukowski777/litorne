@@ -31,6 +31,79 @@ One arithmetic request warms the server. Three fresh Codex clients each read a f
 
 The metric divides the output tokens reported by Codex by wall time, including client startup, prompt processing, tool call, file read and final response. Model startup and warm-up are excluded. The program writes JSON and exits unsuccessfully if the median is below 50 tokens/s or a required interaction fails.
 
+## v0.6.0 on a 32 GB M5
+
+On 27 December 2026 we tested Gemma 4 26B-A4B IT 4-bit on AC power with Metal, DFlash, macOS 27.3 and Codex CLI 0.180.0. All runs used a 32,768-token context and temperature zero. [Full results in French](experiments.md) include the failed combined-file pilot and the reproduction procedure.
+
+### Review build 2b8f300f with launcher 5783720c
+
+The identifiers are local SHA-256 prefixes for the release-mode bridge and the launcher. Each of the 16 complete development runs used the requested command exactly once on all eight tasks. The current build returned **seven usable answers, five fully correct modules and 53 passes out of 64 planned cases**. The JSON merge passed 7/8 and CSV invoices passed 6/8. The SSE parser produced no module, so only 56 cases ran. Median time including checks was 7.42 s, p75 was 9.21 s and the maximum was 85.77 s. The last figure includes a failed turn.
+
+After the successful read, Gemma kept repeating text while generating Python. The bridge reported a failed turn. The [review notes](experiments.md#point-de-reprise) list the code paths and the model-free regression test. The throughput benchmark has yet to run on this exact combination. Release remains on hold.
+
+### Intermediate read-only build ee87be67
+
+The original v0.5.2 client and the first v0.6.0 preview both ran extra commands on all eight Python tickets. The new read-only launcher and bridge allow a direct file read. The shell sandbox, the model and the output limits are unchanged. The same eight examples helped us refine the instructions. This is a development set. The intermediate build ran separately on the same machine, in the same order as the initial comparison.
+
+Each ticket requires exactly one `cat ticket.txt`, the correct file contents and one completed answer containing a single Python block. Eight hidden tests check each module in separate macOS sandbox processes. An answer must be callable and finish in **under 90 s including tests**. At least four modules must pass every test and at least 53 of the 64 cases must pass. Server startup and a neutral warm-up are excluded. There are no edits, retries or manual choices between code blocks within a run.
+
+**This earlier build met the ticket thresholds but failed the separate throughput workload’s interaction checks.** Eight commands matched, all eight modules ran and all 64 cases executed. Four modules passed all eight tests. The overall score was **53/64**. Including checks, the median was 8.27 s, the p75 was 9.92 s and the maximum was 11.42 s. Client time alone was 7.85 s at the median and 9.43 s at the p75.
+
+| Module | Passed | Including tests |
+| --- | ---: | ---: |
+| JSON merge | 7/8 | 4.60 s |
+| Cent allocation | 8/8 | 7.20 s |
+| SSE parser | 1/8 | 8.78 s |
+| Dependencies | 8/8 | 7.77 s |
+| CSV invoices | 6/8 | 10.98 s |
+| SemVer | 7/8 | 11.42 s |
+| API quota | 8/8 | 6.06 s |
+| Calendar slots | 8/8 | 9.57 s |
+
+The largest remaining error source was splitting and interpreting SSE input. The other failures involved nested JSON creation, duplicate and quoted invoice data, and numeric version handling. The read-only fix controls how Litorne presents tools and results. It cannot guarantee correct generated code.
+
+### Three paired project sessions with the intermediate build
+
+Each version used its own launcher and bridge with the same two input files. We alternated version order. All 18 answers were correct. The second lookup followed a read of over 5,700 new tokens, enough to exceed the live cache’s rewind limit.
+
+| Workload | v0.5.2 median / p75 | v0.6.0 median / p75 |
+| --- | ---: | ---: |
+| First request | 2.45 / 2.84 s | 2.01 / 2.02 s |
+| Long read | 11.87 / 12.08 s | 11.97 / 12.13 s |
+| Second lookup | 2.68 / 2.90 s | 2.07 / 2.11 s |
+| Full three-client sequence | 17.70 / 17.78 s | 16.06 / 16.25 s |
+
+The optional profile restored 452–454 system tokens on the second lookup. The baseline reused none. Median lookup time fell by 22.9% and median total time by 9.3%. The long read itself took an extra 0.10 s in the median. Two sequences were faster overall and one was 0.055 s slower. The launcher and the bridge also changed. These runs cannot isolate the effect of the checkpoint or establish how often it will help. The checkpoint occupies up to 480 MiB on the reference model.
+
+### Alexandrie and throughput
+
+Four recorded Alexandrie searches used 34,963 new tokens instead of 40,480. Exact article paths rose from two to four. These replays used the same inputs as during development and did not invoke the read-only launcher.
+
+Before the read-only change, the standard code workload on v0.5.2 measured 52.13, 46.58 and 43.08 tokens/s (median 46.58). The v0.6.0 preview measured 53.89, 56.70 and 50.93 tokens/s (median 53.89). The generated answers varied.
+
+### Python tickets before the read-only fix
+
+We first compared v0.5.2 with the v0.6.0 preview in normal mode, alternating which version ran first. Each ticket had one attempt per version with a new server, a neutral warm-up and a read-only Codex client. The timer covered the whole client turn, including failures, and excluded server startup, warm-up and scoring. Python 3.9.6 ran eight hidden cases per ticket in isolated macOS processes without network access or writes.
+
+**Neither version met the strict protocol on any ticket.** All 16 attempts issued more than the one permitted command. The target was 90 s including checks, with a 180 s generation timeout. The table separately scores the final module without the command-count condition. We made no edits or manual block selections. Missing or unusable answers earn zero.
+
+| Ticket | v0.5.2 | v0.6.0 preview |
+| --- | ---: | ---: |
+| JSON merge | 3/8 · 13.7 s | 3/8 · 11.2 s |
+| Cent allocation | 8/8 · 28.7 s | timeout · 180.1 s |
+| SSE parser | not testable · 121.3 s | timeout · 180.1 s |
+| Dependencies | 8/8 · 26.1 s | 8/8 · 20.7 s |
+| CSV invoices | 7/8 · 30.2 s | 8/8 · 29.5 s |
+| SemVer | timeout · 180.1 s | 0/8 · 29.1 s |
+| API quota | not testable · 27.9 s | not testable · 29.2 s |
+| Calendar slots | not testable · 35.7 s | not testable · 29.1 s |
+
+Both versions returned four testable modules and solved two tickets in full when ignoring the extra commands. v0.5.2 passed 26 of 64 planned checks and the preview passed 19. Each executed 32 checks. The median client turn was 29.46 vs 29.17 s, the p75 was 57.09 vs 67.12 s, and total time was 463.72 vs 509.00 s. The preview timed out twice compared with once for v0.5.2. One sample per task cannot establish causality.
+
+On a separate reverse-order repeat of the cent allocation ticket, both versions read the file and issued several unsuccessful commands. Neither returned a correct solution. We retained the first attempts for scoring.
+
+A separate Responses API control sent the eight tasks directly without tools, with a 4,096-token output cap and the same hidden tests. v0.5.2 solved 4/8 (52/64 cases) and v0.6.0 solved 4/8 (53/64 cases). The completed answers matched byte for byte in 4/8 pairs. This measures a different workflow. The local ticket suite is separate from the repository’s project-editing tests.
+
 ## v0.5.0: same tasks, less rereading
 
 On 22 and 23 December 2026 we ran v0.4.0 (`9401592`) and v0.5.0 on the same 24 GB M5 Pro, on AC power, with Codex CLI 0.179.0 and the [task test](#v030-task-success). Each version made two passes over the 24 tasks and the ten control tasks. A task passes when its files are right and the turn ends without an error. v0.5.0 used the rebuilt [M5 profile](../optimizations/README.md).

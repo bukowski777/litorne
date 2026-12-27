@@ -136,7 +136,9 @@ pub async fn generate(
             Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
             Retry::Answer(_) => "Stop here and do not run anything else. In one or two sentences, in the language of the request, tell the user what is done, and what is not.".to_owned(),
             Retry::Repair(problem) => {
-                let problem = if stopped && problem == CUT {
+                let problem = if events.tools.read_only_shell() && problem == CUT {
+                    "Keep the tool call short. Shell commands are read-only.".to_owned()
+                } else if stopped && problem == CUT {
                     format!("Do not write {} again: a reply cannot hold it. If you have not seen the exact lines to change, print them first with grep -n -A 9. Then change only them, with python3 - <<'EOF' and str.replace. Write it again only if the user asked to replace all of it with a short text.", events.tools.long.join(" or "))
                 } else if repeated && problem == CUT {
                     "Your last call never ended: it kept adding the same text. Choose a different and much shorter command, without comments. To write many equal lines, use a loop in python3 - <<'EOF'.".to_owned()
@@ -148,9 +150,14 @@ pub async fn generate(
         };
         if reason == "length" {
             let lines = (left / 32).clamp(1, 16);
+            let operation = if events.tools.read_only_shell() {
+                "If the tool accepts chunks"
+            } else {
+                "For a large write"
+            };
             hint.push_str(&format!(
                 " The previous call hit the output limit. This call has {left} tokens. \
-                 For a large write, send ONLY the next chunk of at most {lines} complete lines. \
+                 {operation}, send ONLY the next chunk of at most {lines} complete lines. \
                  Close the call with </tool_call> immediately after that chunk. \
                  Preserve prior work and wait for the result before continuing."
             ));

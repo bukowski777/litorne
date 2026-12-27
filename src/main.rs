@@ -52,7 +52,12 @@ struct Local {
 }
 
 impl Local {
-    fn translate(&self, data: &Value, budget: Option<u64>) -> tools::Check<request::Plan> {
+    fn translate(
+        &self,
+        data: &Value,
+        budget: Option<u64>,
+        read_only: bool,
+    ) -> tools::Check<request::Plan> {
         let mut last = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
         let input = &data["input"];
         let start = input
@@ -61,6 +66,7 @@ impl Local {
             .map_or_else(|| input.to_string(), |start| json!(start).to_string());
         let mut first = DefaultHasher::new();
         start.hash(&mut first);
+        read_only.hash(&mut first);
         let session = data["prompt_cache_key"]
             .as_str()
             .map(|key| (key.to_owned(), first.finish()));
@@ -68,7 +74,7 @@ impl Local {
             .as_ref()
             .filter(|(id, _)| session.as_ref() == Some(id))
             .map(|(_, rules)| rules.as_str());
-        let plan = request::translate(data, budget, rules)?;
+        let plan = request::translate(data, budget, rules, read_only)?;
         if let Some(id) = session
             && plan.tools.active()
         {
@@ -162,6 +168,8 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     {
         return error(S::UNSUPPORTED_MEDIA_TYPE, "Expected uncompressed JSON");
     }
+    // A client preference for shell examples, never a grant of permissions.
+    let read_only = headers.get("x-litorne-read-only").is_some_and(|v| v == "1");
     let bytes = match timeout(
         Duration::from_secs(10),
         Limited::new(req.into_body(), MAX_BODY).collect(),
@@ -176,7 +184,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
         return error(S::BAD_REQUEST, "Invalid JSON");
     };
     let begin = Instant::now();
-    let plan = match local.translate(&data, thinking.budget()) {
+    let plan = match local.translate(&data, thinking.budget(), read_only) {
         Ok(plan) => plan,
         Err(msg) => {
             Events::new(Default::default(), None).log(begin, thinking.label(), Some(msg));

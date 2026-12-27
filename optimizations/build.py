@@ -44,6 +44,7 @@ def checkout(source, output):
     git("apply", "--whitespace=error-all", PATCHES / "dflash.patch", PATCHES / "prefill.patch",
         PATCHES / "expert-selection.patch", PATCHES / "thinking.patch",
         PATCHES / "thinking-budget.patch", PATCHES / "interrupted-requests.patch")
+    git("apply", "--whitespace=error-all", PATCHES / "system-checkpoint.patch")
 
 
 def sentences(data):

@@ -148,19 +148,25 @@ def session_catalog(home, workspace_write):
 def session_facts(workspace_write):
     """Codex repeats these limits as 1,300 tokens of paths. Put what changes last, for the KV cache."""
     if workspace_write:
-        access, question = "can change files in this project and in $TMPDIR, except .git and .agents.", " or change it"
+        access = "can change files in this project and in $TMPDIR, except .git and .agents."
+        # Without discovery, Gemma sometimes replaces a file that it has not read.
+        guidance = "Before you answer about this project or change it, run ls and read the code concerned."
     else:
         # A bare refusal is not enough: Gemma then claims a change that the sandbox denied.
-        access, question = ("cannot change any file: this session is read-only. When asked for a change, do not "
-                            "write it: show it, and say that applying it needs a restart with --workspace-write."), ""
+        access = ("cannot change any file: this session is read-only. If asked to edit a file on disk, "
+                  "show the proposed change and say that applying it needs a restart with --workspace-write.")
+        guidance = ("Respect the user's exact command and tool limits. Read named files directly. "
+                    "Never run commands to write files. Never use tool calls to demonstrate a change. "
+                    "A request for code in your reply does not need write access. Answer in the exact format requested. "
+                    "When asked for code only, default to a single concise implementation with the necessary imports. "
+                    "Respect explicit precision requirements. Omit comments unless requested.")
     return (
         f"Commands run in a macOS sandbox without network. They {access} They cannot read .env files, "
         ".ssh, .aws or .codex. Access cannot be extended: never ask for it.\n"
         f"Shell: zsh. Date: {time.strftime('%Y-%m-%d')}. "
         # Quoted, so that a folder name stays a name.
         f"Project folder: {json.dumps(str(Path.cwd()), ensure_ascii=False)}\n"
-        # Without it, Gemma sometimes replaces a file that it has not read.
-        f"Before you answer about this project{question}, run ls and read the code concerned."
+        f"{guidance}"
     )
 
 
@@ -349,6 +355,8 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
                      + ",TMPDIR=" + json.dumps(str(home / "scratch")) + "}"]
     for feature in ["apps", "plugins", "hooks", "goals", "multi_agent", "view_image", "shell_snapshot"]:
         cmd += ["--disable", feature]
+    # Guidance for this client only. Codex still enforces the filesystem profile.
+    headers = '' if workspace_write else 'http_headers={"x-litorne-read-only"="1"},'
     for config in [
         *settings,
         # Trusting a project in the TUI can otherwise merge its MCP servers
@@ -367,8 +375,8 @@ def cli(stack, key, prompt, as_json, workspace_write, thinking=False, session=No
         "model_catalog_json=" + json.dumps(str(session_catalog(home, workspace_write)), ensure_ascii=False),
         'model_provider="litorne"',
         'model_providers.litorne={name="Litorne",base_url='
-        + json.dumps(provider_base_url(thinking, budget)) + ','
-        'env_key="LITORNE_API_KEY",wire_api="responses",request_max_retries=0,'
+        + json.dumps(provider_base_url(thinking, budget)) + ',' + headers
+        + 'env_key="LITORNE_API_KEY",wire_api="responses",request_max_retries=0,'
         'stream_max_retries=0,supports_websockets=false}',
     ]:
         cmd += ["-c", config]

@@ -400,6 +400,29 @@ class TestBridge(LocalBridge):
         self.assertIn("rules", history[0]["content"])
         self.assertIn("result-proof", history[-1]["content"])
 
+    def test_read_only_guidance_is_scoped_to_the_request_and_its_summary(self):
+        history = [{"role": "user", "content": "Read both files."}]
+        for name in ("a", "b"):
+            history.extend([
+                {"type": "function_call", "name": "exec_command", "call_id": name,
+                 "arguments": json.dumps({"cmd": "cat " + name})},
+                {"type": "function_call_output", "call_id": name,
+                 "output": "Process exited with code 0\nOutput:\n" + "1234567890\n" * 2000},
+            ])
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for headers, tools, has_rules in [(AUTH, [SHELL], True), (read, [], False),
+                                          (read, [SHELL], True), (read, [], True),
+                                          (AUTH, [], False), (AUTH, [SHELL], True)]:
+            payload = body(input=history, tools=tools, instructions="base", prompt_cache_key="shared")
+            self.assertEqual(request(payload, headers)[0], 200)
+            messages = self.mock.received[-1][2]["messages"]
+            rules = messages[0]["content"]
+            self.assertEqual("raw command" in rules, has_rules)
+            self.assertEqual("tee notes.txt" in rules, has_rules and headers is AUTH)
+            for result in (messages[3], messages[5]):
+                self.assertIn("grep -n", result["content"])
+                self.assertEqual("str.replace" in result["content"], headers is AUTH)
+
     def test_summary_without_tools_keeps_the_rules_of_the_same_session_only(self):
         history = [{"role": "developer", "content": "base"}, {"role": "user", "content": "Bonjour"}]
         prompts = []
@@ -525,6 +548,91 @@ class TestBridge(LocalBridge):
         self.assertEqual(final["usage"]["output_tokens"], 6)
         self.assertEqual(final["usage"]["total_tokens"], 21)
         self.assertEqual(len(self.mock.received), 2)
+
+    def test_read_only_command_between_paragraphs_is_only_an_example(self):
+        command = '<tool_call>\necho "ABC" > right.txt\n</tool_call>'
+        text = "Utilisez la commande suivante :\n\n" + command + "\n\nRelancez avec --workspace-write."
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.mock.received, self.mock.replies = [], [text, command]
+                status, raw = request(body(stream=stream, tools=[SHELL]), read)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), 1)
+                if stream:
+                    events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith("data:")]
+                    self.assertFalse(any("function_call" in e["type"] for e in events))
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    result = events[-1]["response"]
+                else:
+                    result = json.loads(raw)
+                [item] = result["output"]
+                self.assertEqual(item["type"], "message")
+                answer = item["content"][0]["text"]
+                self.assertEqual(answer, text + "\n\nLitorne did not send the embedded command for execution.")
+                if stream:
+                    self.assertEqual(answer, "".join(e["delta"] for e in events
+                                                     if e["type"] == "response.output_text.delta"))
+
+    def test_read_only_misplaced_shell_tool_name_never_reaches_the_client(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        invalid = "<tool_call>\nexec_command cat discarded.txt\n</tool_call>"
+        for retry in (SHELL_CALL, invalid):
+            with self.subTest(retry=retry):
+                self.mock.received, self.mock.replies = [], [invalid, retry]
+                status, raw = request(body(tools=[SHELL]), read)
+                self.assertEqual(len(self.mock.received), 2)
+                hint = self.mock.received[1][2]["messages"][-1]["content"]
+                self.assertIn("without the tool name", hint)
+                self.assertNotIn("discarded.txt", hint)
+                self.assertNotIn("discarded.txt", raw)
+                if retry == SHELL_CALL:
+                    self.assertEqual(status, 200)
+                    [call] = json.loads(raw)["output"]
+                    self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+                else:
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("function_call", raw)
+
+    def test_read_only_keeps_standalone_calls_and_confirms_a_final_call(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        intro = "Je vérifie le dossier.\n"
+        for headers, text, count in [(read, SHELL_CALL, 1), (read, intro + SHELL_CALL + "\n", 2),
+                                     (AUTH, intro + SHELL_CALL + "\nFin.", 2)]:
+            with self.subTest(text=text):
+                self.mock.received, self.mock.replies = [], [text, SHELL_CALL]
+                status, raw = request(body(tools=[SHELL]), headers)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), count)
+                call = json.loads(raw)["output"][-1]
+                self.assertEqual(call["type"], "function_call")
+                self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+
+    def test_read_only_example_rule_does_not_cover_other_tools_or_required_calls(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        self.mock.replies = [MIXED + "\nFin.", CALL]
+        status, raw = request(body(tools=[SHELL, TOOL]), read)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["output"][-1]["name"], TOOL["name"])
+        self.assertEqual(len(self.mock.received), 2)
+
+        self.mock.received, self.mock.replies = [], ["Introduction\n" + SHELL_CALL + "\nFin."]
+        status, raw = request(body(tools=[SHELL], tool_choice="required"), read)
+        self.assertEqual(status, 502)
+        self.assertNotIn("embedded command", raw)
+        self.assertEqual(len(self.mock.received), 1)
+
+    def test_read_only_example_rule_does_not_bypass_call_validation(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for block in (SHELL_CALL + "\n" + SHELL_CALL, "<tool_call>\n\n</tool_call>"):
+            with self.subTest(block=block):
+                text = "Introduction\n" + block + "\nFin."
+                self.mock.received, self.mock.replies = [], [text, SHELL_CALL]
+                status, raw = request(body(tools=[SHELL]), read)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), 2)
+                self.assertNotIn("embedded command", raw)
+                self.assertEqual(json.loads(raw)["output"][-1]["type"], "function_call")
 
     def test_mixed_call_confirmation_is_attempted_only_once_and_must_match(self):
         confirmations = {
@@ -682,6 +790,35 @@ class TestBridge(LocalBridge):
                 self.assertNotIn("private", hint)
                 self.assertNotIn(CALL, hint)
 
+    def test_read_only_retry_does_not_suggest_writing_chunks(self):
+        self.mock.replies = ["<tool_call>\ncat", SHELL_CALL]
+        self.mock.finish = ["length", "stop"]
+        status, _ = request(body(tools=[SHELL], max_output_tokens=1024),
+                            {**AUTH, "x-litorne-read-only": "1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.mock.received), 2)
+        hint = self.mock.received[-1][2]["messages"][-1]["content"]
+        self.assertIn("output limit", hint)
+        self.assertNotIn("large write", hint)
+
+    def test_read_only_shell_keeps_chunking_for_other_tools(self):
+        edit = {"type": "custom", "name": "edit"}
+        for tools in ([edit], [edit, SHELL]):
+            self.mock.received = []
+            self.mock.replies = ['<tool_call>{"name":"edit","input":"cut',
+                                 '<tool_call>{"name":"edit","input":"part"}</tool_call>']
+            self.mock.finish = ["length", "stop"]
+            status, raw = request(body(tools=tools, max_output_tokens=1024),
+                                  {**AUTH, "x-litorne-read-only": "1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["output"][0]["input"], "part")
+            rules = self.mock.received[0][2]["messages"][0]["content"]
+            self.assertNotIn("tee notes.txt", rules)
+            hint = self.mock.received[-1][2]["messages"][-1]["content"]
+            self.assertIn("chunk", hint)
+            self.assertEqual("For a large write" in hint, SHELL not in tools)
+            self.assertEqual("Shell commands are read-only" in hint, SHELL in tools)
+
     def test_truncated_write_uses_the_reserved_budget_to_request_a_smaller_chunk(self):
         for total, reserve in [(4096, 512), (1024, 256)]:
             with self.subTest(total=total):
@@ -825,6 +962,25 @@ class TestBridge(LocalBridge):
                 if status == 200:
                     [call] = json.loads(raw)["output"]
                     self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+
+    def test_read_only_repeated_text_is_not_a_completed_answer(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.mock.chunks = [itertools.chain(["The bee "], itertools.repeat("goes to the hive and "))]
+                status, raw = request(body(stream=stream, tools=[SHELL]),
+                                      {**AUTH, "x-litorne-read-only": "1"})
+                self.assertEqual(status, 200 if stream else 502)
+                self.assertIn("kept repeating itself", raw)
+                if stream:
+                    self.assertIn("response.failed", raw)
+                    self.assertNotIn("response.completed", raw)
+
+    def test_read_only_header_without_a_shell_keeps_the_repetition_note(self):
+        self.mock.chunks = [itertools.chain(["The bee "], itertools.repeat("goes to the hive and "))]
+        status, raw = request(body(tools=[TOOL]), {**AUTH, "x-litorne-read-only": "1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["status"], "completed")
+        self.assertIn("Litorne stopped this reply", raw)
 
     def test_a_reply_that_repeats_itself_is_cut_early(self):
         note = "Litorne stopped this reply: Gemma was repeating itself."

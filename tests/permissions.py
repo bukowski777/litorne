@@ -198,9 +198,17 @@ class Permissions(protocol.LocalBridge):
         events = [json.loads(line) for line in client.stdout.splitlines()]
         self.assertEqual(events[-1]["type"], "turn.completed")
         self.assertEqual(len(self.mock.received), len(commands) + 1)
+        for _, _, request in self.mock.received:
+            rules = request["messages"][0]["content"]
+            self.assertEqual("tee notes.txt" in rules, write)
+            self.assertEqual("run ls and read" in rules, write)
         outputs = [req["messages"][-1]["content"].split("\n", 1)[1]
                    for _, _, req in self.mock.received[1:]]
         self.assertIn(proof, outputs[0])
+        self.assertEqual("give just the requested answer" in outputs[0], not write)
+        self.assertEqual("Process exited with code 0" in outputs[0], write)
+        if not write:
+            self.assertNotIn("give just the requested answer", outputs[1])  # Denied write.
         if write:
             self.assertEqual((work / "note.txt").read_text(), "helloworld")
             self.assertEqual((work / "test.svg").read_text(), "<svg><mask><rect/></mask></svg>\n")

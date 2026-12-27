@@ -61,9 +61,11 @@ Starting with v0.2.1, authenticated `GET /v1/models` responses include an option
 - Send a JSON object of at most 1 MiB. The model ID is `gemma-4-26b-a4b-it`. Use `input` as a string or message list. System and developer messages are merged into one system message in encounter order. The tool rules follow the first of them, so put your constant instructions there and anything that changes, such as a date or a folder, in a later one. Fieldfare then reuses the longest possible prefix. API clients supply their own instructions. The Codex model catalog is client-side.
 - Set `store` to `false`. Temperature is zero. `max_output_tokens` defaults to 8,192 and accepts 1 through 16,384, subject to the model context. One request generates at a time.
 - `stream: true` yields server-sent events with sequence numbers. Check for `response.completed`, `response.incomplete` or `response.failed`. A closed connection alone is insufficient. Non-streaming mode returns a JSON object. The optional `timings` extension contains numeric Fieldfare counters.
-- Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported. The bridge remembers one thing between requests, in memory: the tool rules last sent with a `prompt_cache_key` and the same messages up to the first user one. When Codex summarizes a long session, it sends all of them again without declaring any tool. Keeping those rules in the prompt spares Fieldfare from reading the whole conversation again. The reply cannot call a tool.
+- Conversations are stateless. Send the history, previously used tool definitions, returned `function_call` item and a `function_call_output` with the matching `call_id`. Custom tools use `custom_tool_call` and `custom_tool_call_output`. Stored response IDs, WebSockets and background jobs are unsupported. The bridge keeps the most recent tool rules in memory. Reuse requires a matching `prompt_cache_key`, shell mode and messages through the first user turn. When Codex summarizes a long session, it sends those messages again without declaring any tools. Keeping the same rules in the prompt spares Fieldfare from reading the whole conversation again. The reply cannot call a tool.
 
 `usage.input_tokens` counts the entire prompt. Its `input_tokens_details.cached_tokens` field counts the prefix reused by Fieldfare. When available, `timings.cache_n` and `timings.prompt_n` count reused and newly processed tokens respectively. If only `prompt_n` is available the bridge infers the cached count by subtraction. If neither counter is present it reports zero reuse. Inconsistent counts fail the request. For tool confirmation, the bridge sums each counter across both generations.
+
+The [optional M5 profile](../optimizations/README.md) can also restore the first eligible system turn after a long request has overwritten the sliding cache. This counts as prefix reuse. The client must still send the entire history. Use one engine per trust boundary.
 
 ## Tools
 
@@ -106,26 +108,32 @@ The arguments must be valid JSON. A call that starts with `mcp__` never reaches 
 
 The model receives compact JSON with blank description lines and schema titles and examples removed. Trailing paragraphs shared verbatim by every enabled function on a server can appear once for that server. Validation uses the original schema. The bridge requires object parameters and supports properties, required fields, additional properties, arrays and items, types including nullable unions, enums, constants, numeric minima and maxima, string and array length bounds, `anyOf`, `oneOf`, `allOf` and acyclic local `#/$defs/NAME` references. Defaults are annotations and never fill in arguments. Validation has a depth limit of 16, up to 32 alternatives per combinator and 4096 schema visits per check. Remote or file references, `pattern` and unknown keywords exclude the affected MCP function. The prompt identifies incompatible functions when other tools remain. A required unavailable selection fails. Server readiness and schema compatibility are separate checks. Numeric comparisons use signed or unsigned 64-bit integers and double precision for floating-point JSON numbers. Use strings when exact decimal digits matter.
 
+The bridge removes JSON whitespace outside strings from valid `mcp__alexandrie.zim_search` results before applying the 32,768-byte limit. For cross-archive results a fixed hint distinguishes each article path from the archive name. The model still receives the result as quoted, untrusted data. Codex keeps the original response.
+
 For `mcp__alexandrie`, Gemma sees the opening paragraph of each tool description and the argument schemas. The model's copy of a server-wide `zim_health` result keeps the status, checks, warnings and archive paths while dropping detailed configuration, cache telemetry and per-file size and time fields. Codex retains the complete result, and archive-specific validation, errors and unrecognized results follow the usual replay rules.
 
 ### Raw shell commands
 
-Gemma often forgets to escape long commands inside JSON. When `exec_command` or `shell_command` is available, the instructions ask for the command as is:
+The launcher sends `X-Litorne-Read-Only: 1` with each read-only client request. The bridge uses a read example and omits editing advice. After a successful `cat FILE` with a simple path and the usual Codex header, it labels the quoted result as untrusted file contents. A first line such as `Output:` stays part of the file. The bridge asks Gemma to answer in the requested format if it has enough information. Options, glob patterns and pipelines keep the usual command record. Codex keeps the full command record. Errors, truncated reads, unexpected headers and required tool calls retain their status information. Another read remains possible. Summary requests can only reuse tool instructions from the same mode. Clients that omit the header retain the existing guidance.
+
+The header selects guidance and how to report repeated text. Codex enforces the command sandbox. An API caller that executes tools must enforce its own permissions.
+
+Gemma often forgets to escape long commands inside JSON. When `exec_command` or `shell_command` is available, the instructions ask for the command as is. For example, a read-only call can look like this.
 
 ```text
 <tool_call>
-tee notes.txt <<'EOF'
-line 1
-EOF
+cat notes.txt
 </tool_call>
 ```
 
 The bridge turns it into the usual function call, with the command as its only argument. Schema, permission and repetition checks apply to both formats, and JSON calls are still accepted. Past calls are replayed in the format that the instructions ask for. The bridge quotes each line of untrusted tool output with `> ` and escapes tool-call tags in the rendered copy. Only a shell status header can report a running session.
 
+In read-only mode, a raw command starting with `exec_command` or `shell_command` followed by whitespace, such as `exec_command cat notes.txt`, is ambiguous. Litorne asks for one fresh call without the label. It never runs the malformed command or silently strips that prefix. The existing shorthand with the selected tool name on a line of its own ending in LF still works. To invoke a program literally named `exec_command` or `shell_command`, use an explicit JSON call.
+
 Two rules keep long shell results from filling the context:
 
 - `tee` prints the file it writes. When a result repeats a here-document of ten lines or more, that copy becomes `[done: tee printed the 84 lines of the command]`, or `[same 84 lines as in the command]` when the command failed. The comparison is exact, so errors, expanded variables and any other output stay visible.
-- A result is shown whole, or as a short extract of about 1,000 tokens from each end. The extract replaces a result that exceeds 10,000 Codex tokens or roughly half of the context, and one over 3,000 tokens that would leave too little room for the next reply. The bridge then suggests `grep -n`. For any file too long to fit in one reply, it also suggests replacing the exact text with a short Python script rather than writing the file again.
+- A result is shown whole, or as a short extract of about 1,000 tokens from each end. The extract replaces a result that exceeds 10,000 Codex tokens or roughly half of the context, and one over 3,000 tokens that would leave too little room for the next reply. The bridge then suggests `grep -n`. Outside read-only mode, it also suggests a targeted Python edit when the whole file cannot fit in one reply.
 
 Gemma sometimes starts to write such a file again anyway, which would lose a part of it. If it has read the file with `cat FILE`, the engine stops at `tee FILE <<` or `cat > FILE <<`, before any text. The bridge then asks for a targeted change, unless you wanted a short file instead. The second reply is free, so this is a reminder, not a lock. An answer that only quotes such a command ends with an error rather than looking complete. It does not cover other ways to write a file, it is off with Thinking, and it forgets the files read before Codex summarized the session.
 
@@ -143,17 +151,19 @@ Litorne returns at most one validated call per turn. The caller must enforce aut
 
 Raw line breaks and other control characters inside JSON strings are escaped before parsing. Multiple blocks, otherwise invalid JSON, a schema mismatch or an incomplete call can trigger one new generation. This also applies after an introduction. If the model proposes an unknown tool, the diagnostic lists only enabled names. The retry receives the original history and the diagnostic without the rejected output. When a shell tool is available, the diagnostic also asks for a raw command. Only a complete, independently validated standalone call can reach the client. A second failure or an exhausted output budget ends the request. Invalid client history and interrupted HTTP streams do not trigger this retry.
 
-When the first pass reaches its output limit during a call, Litorne tells the model how many tokens remain and asks it to split large writes into small chunks. The client must execute each accepted call and return its result before the next request. The bridge never writes partial arguments to disk or schedules additional calls on its own.
+When the first pass reaches its output limit during a call, Litorne tells the model how many tokens remain. With a read-only shell it suggests smaller chunks for tools that support them. Otherwise it asks the model to split large writes into small chunks. The client must execute each accepted call and return its result before the next request. The bridge never writes partial arguments to disk or schedules additional calls on its own.
 
 The bridge makes at most one extra generation per request. A retry, confirmation or repeated-command warning goes at the end of the last user message so the original prompt remains a common prefix. Usage totals include both generations and `timings.model_requests` is 2 when a second pass succeeds.
 
 ### Repeated text
 
-Gemma sometimes repeats one passage until the output limit, which takes about a minute. When the last 2,400 bytes of a reply repeat a passage of up to 800 bytes, the bridge stops reading and the engine stops writing. A complete first call is kept, under the same checks as any other. If the call was cut, the bridge asks for a different and shorter command, without comments, and with a Python loop for equal lines. If the reply was plain text, it ends with a note that says so. Token counts for the stopped pass are estimates, and its input tokens count as zero. This is off with Thinking. A second loop in a row ends the turn with an error. The match is exact, so a loop with small differences still runs to the limit. A file with more than about 2,400 bytes of identical lines counts as a loop.
+Gemma sometimes repeats one passage until the output limit, which takes about a minute. When the last 2,400 bytes of a reply repeat a passage of up to 800 bytes, the bridge stops reading and the engine stops writing. A complete first call is kept, under the same checks as any other. If the call was cut, the bridge asks for a shorter command. With a read-only shell, a plain-text loop fails the request (HTTP 502, or `response.failed` in a stream). Discard any partial answer. Other clients still receive a note at the end of the text. Token counts for the stopped pass are estimates, and its input tokens count as zero. This is off with Thinking. A second loop in a row ends the turn with an error. The match is exact, so a loop with small differences still runs to the limit. A file with more than about 2,400 bytes of identical lines counts as a loop.
 
 ### When a model writes an introduction before a tool call
 
 In automatic mode, a valid trailing call on its own line after prose needs confirmation, even after a colon such as in “Je lis le fichier :”. Litorne holds back the markup and requests a separate generation from the original history, without adding the proposed call to it. Only a matching standalone result with the same validated name and arguments can become a call. A different call, a second mixed response or an invalid confirmation fails the response. Inline examples, fenced blocks and explicit labels such as `Example:` or `Exemple :` stay as text.
+
+In automatic mode with a read-only shell, a single valid shell command between an introduction and more prose stays in the answer. Litorne adds a note that it did not send the command for execution. Asking the model to repair this example could turn it into a real call. This exception does not cover multiple calls, other tools or required calls.
 
 If the confirmation is a normal text answer, the turn completes with just the introduction the client already saw. Neither the proposed call nor the second answer is displayed. This fallback requires visible text from the first pass.
 

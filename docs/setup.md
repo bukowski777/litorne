@@ -101,7 +101,9 @@ Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This
 | `./launch.py --connect` | Read-only on a running server |
 | `./launch.py --connect --workspace-write` | Write access for this client only |
 
-Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access. Gemma learns its access at launch, so restart the client to change it.
+Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. Each client chooses its own permissions. Omit the option for the next client to return to read-only access.
+
+In read-only mode, name a file directly or specify a command and a limit. For example, try `./launch.py --connect --json 'Run only cat README.md and summarize the project in one sentence.'` The launcher no longer requests a preliminary directory listing. The bridge shows a read example and encourages a direct answer. Other requests can still use several tools. These instructions guide Gemma and cannot guarantee an exact command count. Inspect the JSON events if the count matters.
 
 Choose a dedicated project directory and back up your work. Write access permits deletion and overwriting. It does not grant network access to commands. See [Security](../SECURITY.md) for the protected paths and limits.
 
@@ -114,7 +116,7 @@ Run these checks from the Litorne checkout in a normal macOS terminal with both 
 /usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare --workspace-write
 ```
 
-Omit `--workspace-write` from the second command to test a real read-only turn. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
+Omit `--workspace-write` from the second command to require one exact read and a matching answer. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
 
 ## Keep logs
 
