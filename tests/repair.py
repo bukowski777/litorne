@@ -186,10 +186,11 @@ class Repair(unittest.TestCase):
         raw = draft("def other(rows) -> list | None:\n    return rows")
         for status in (0, 1):
             output = io.BytesIO()
+            stdout = io.TextIOWrapper(output, encoding="utf-8")
             client = Mock(returncode=status)
             client.communicate.side_effect = [subprocess.TimeoutExpired("client", .25), (raw, None)]
             args = ["launch.py", "--repair-python", "--json", "--connect", PROMPT]
-            with patch.object(sys, "argv", args), patch.object(sys, "stdout", Mock(buffer=output)), \
+            with patch.object(sys, "argv", args), patch.object(sys, "stdout", stdout), \
                     patch.object(launch, "CODEX", Path(sys.executable)), patch.object(launch, "ready"), \
                     patch.dict(launch.os.environ, {launch.API_KEY: "k" * 64}), patch.object(launch.os, "umask"), \
                     patch.object(launch.resource, "setrlimit"), patch.object(launch.signal, "signal"), \
