@@ -1,0 +1,4 @@
+ordre_physique,essai,position_plan,ticket,variante,passage,secteur_debut,secteur_avant_client,secteur_apres_client,secteur_fin,total_s,cas_valides,cas_detail,requetes,jetons_entree,jetons_sortie,retenu,sha256_reponse
+63,initial,63,N6,CDE,2,1,0,0,0,11.316052,8,pppppppp,2,1282,503,0,1431923b6952d0f90958b50a344499164ea6c8872756dc3aaafc3b7f17cc2954
+64,secteur,63,N6,CDE,2,1,1,1,1,11.859475,8,pppppppp,2,1282,503,1,1431923b6952d0f90958b50a344499164ea6c8872756dc3aaafc3b7f17cc2954
+65,secteur,64,N6,CD,2,1,1,1,1,10.720786,8,pppppppp,2,1282,503,1,1431923b6952d0f90958b50a344499164ea6c8872756dc3aaafc3b7f17cc2954

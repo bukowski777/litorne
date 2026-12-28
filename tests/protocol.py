@@ -17,6 +17,7 @@ import sys
 MODEL = "gemma-4-26b-a4b-it"
 CLIENT, BACKEND = secrets.token_hex(32), secrets.token_hex(32)
 AUTH = {"Authorization": "Bearer " + CLIENT, "Content-Type": "application/json"}
+RESET = "/v1/session/reset"
 TOOL = {"type": "function", "name": "lookup", "parameters": {
     "type": "object", "properties": {"n": {"type": "integer"}},
     "required": ["n"], "additionalProperties": False}}
@@ -36,6 +37,17 @@ class Local(http.server.BaseHTTPRequestHandler):
         backend = self.server
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         backend.received.append((self.path, self.headers["Authorization"] == "Bearer " + BACKEND, body))
+        if backend.pause:
+            started, release = backend.pause
+            started.set()
+            release.wait(5)
+        if self.path == RESET:
+            code, data = backend.reset_reply
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         generation = len(backend.received) - 1
         reply = (backend.reply if not backend.replies else
                  backend.replies[min(generation, len(backend.replies) - 1)])
@@ -123,9 +135,96 @@ class LocalBridge(unittest.TestCase):
         self.mock.reasoning = None
         self.mock.forced = None
         self.mock.left = 0
+        self.mock.pause = None
+        self.mock.reset_reply = (200, b'{"status":"reset"}')
 
 
 class TestBridge(LocalBridge):
+    def session_id(self):
+        conn = http.client.HTTPConnection("127.0.0.1", 18087, timeout=5)
+        try:
+            conn.request("GET", "/v1/models", headers=AUTH)
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            session = response.getheader("X-Litorne-Session")
+            self.assertRegex(session, r"^session_[0-9a-f]{32}$")
+            return session
+        finally:
+            conn.close()
+
+    def test_reset_clears_rules_and_rotates_session_only_on_ack(self):
+        history = [{"role": "developer", "content": "base"}, {"role": "user", "content": "Bonjour"}]
+        self.response(input=history, tools=[TOOL], prompt_cache_key="old")
+        previous = self.session_id()
+        for reply in [(404, b"private"), (503, b"busy"), (200, b'{"status":"ok"}'),
+                      (200, b"not-json"), (200, b" " * 2048 + b'{"status":"reset"}')]:
+            self.mock.reset_reply = reply
+            status, data = request({}, path=RESET)
+            self.assertIn(status, (429, 502))
+            self.assertNotIn("private", data)
+            self.assertEqual(previous, self.session_id())
+        self.response(input=history, prompt_cache_key="old")
+        self.assertIn("lookup", self.mock.received[-1][2]["messages"][0]["content"])
+        self.mock.reset_reply = (200, b'{"status":"reset"}')
+        status, data = request({}, path=RESET)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {"status": "reset"})
+        self.assertEqual(self.mock.received[-1], (RESET, True, {}))
+        self.assertNotEqual(previous, self.session_id())
+        self.response(input=history, prompt_cache_key="old")
+        self.assertEqual(self.mock.received[-1][2]["messages"][0]["content"], "base")
+
+    def test_reset_rejects_bad_auth_origin_payload_and_method(self):
+        start = self.session_id()
+        for headers in [{}, dict(AUTH, Authorization="Bearer " + BACKEND), dict(AUTH, Host="bad.example"),
+                        dict(AUTH, Origin="https://invalid.example"), dict(AUTH, **{"Sec-Fetch-Site": "same-origin"})]:
+            self.assertIn(request({}, headers, RESET)[0], [401, 403])
+        self.assertEqual(request(None, path=RESET)[0], 404)
+        for obj in [[], "reset", {"prompt_cache_key": "id"}]:
+            self.assertEqual(request(obj, path=RESET)[0], 400)
+        self.assertEqual(request({}, dict(AUTH, **{"Content-Type": "text/plain"}), RESET)[0], 415)
+        self.assertEqual(start, self.session_id())
+        self.assertEqual(self.mock.received, [])
+
+    def test_reset_refused_while_generating_and_vice_versa(self):
+        for first, second in [(RESET, "/v1/responses"), ("/v1/responses", RESET)]:
+            started, release = threading.Event(), threading.Event()
+            self.mock.pause = (started, release)
+            results = []
+            def send():
+                results.append(request({} if first == RESET else body(), path=first)[0])
+            thread = threading.Thread(target=send)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(request({} if second == RESET else body(), path=second)[0], 429)
+            finally:
+                release.set()
+                thread.join(6)
+            self.assertEqual(results, [200])
+
+    def test_reset_command_is_standalone(self):
+        def cli(*args, key=CLIENT):
+            return subprocess.run([ROOT / "target/release/litorne", "--reset-session", *args],
+                                  env={"LITORNE_API_KEY": key}, capture_output=True, timeout=10)
+        for arg in ["prompt", "--serve", "--connect", "--workspace-write", "--thinking", "--json"]:
+            self.assertNotEqual(cli(arg).returncode, 0)
+        for key in ["", "short", BACKEND]:
+            invalid = cli(key=key)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertNotIn(BACKEND.encode(), invalid.stderr + invalid.stdout)
+        self.assertEqual(self.mock.received, [])
+        start = self.session_id()
+        ok = cli()
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(ok.stdout, b"Session reset.\n")
+        self.assertNotEqual(start, self.session_id())
+        self.assertEqual(self.mock.received, [(RESET, True, {})])
+        self.mock.reset_reply = (404, b"private")
+        failed = cli()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn(b"private", failed.stderr + failed.stdout)
+
     def response(self, **kw):
         status, raw = request(body(**kw))
         self.assertEqual(status, 200, raw[:200])
@@ -400,6 +499,29 @@ class TestBridge(LocalBridge):
         self.assertIn("rules", history[0]["content"])
         self.assertIn("result-proof", history[-1]["content"])
 
+    def test_read_only_guidance_is_scoped_to_the_request_and_its_summary(self):
+        history = [{"role": "user", "content": "Read both files."}]
+        for name in ("a", "b"):
+            history.extend([
+                {"type": "function_call", "name": "exec_command", "call_id": name,
+                 "arguments": json.dumps({"cmd": "cat " + name})},
+                {"type": "function_call_output", "call_id": name,
+                 "output": "Process exited with code 0\nOutput:\n" + "1234567890\n" * 2000},
+            ])
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for headers, tools, has_rules in [(AUTH, [SHELL], True), (read, [], False),
+                                          (read, [SHELL], True), (read, [], True),
+                                          (AUTH, [], False), (AUTH, [SHELL], True)]:
+            payload = body(input=history, tools=tools, instructions="base", prompt_cache_key="shared")
+            self.assertEqual(request(payload, headers)[0], 200)
+            messages = self.mock.received[-1][2]["messages"]
+            rules = messages[0]["content"]
+            self.assertEqual("raw command" in rules, has_rules)
+            self.assertEqual("tee notes.txt" in rules, has_rules and headers is AUTH)
+            for result in (messages[3], messages[5]):
+                self.assertIn("grep -n", result["content"])
+                self.assertEqual("str.replace" in result["content"], headers is AUTH)
+
     def test_summary_without_tools_keeps_the_rules_of_the_same_session_only(self):
         history = [{"role": "developer", "content": "base"}, {"role": "user", "content": "Bonjour"}]
         prompts = []
@@ -525,6 +647,91 @@ class TestBridge(LocalBridge):
         self.assertEqual(final["usage"]["output_tokens"], 6)
         self.assertEqual(final["usage"]["total_tokens"], 21)
         self.assertEqual(len(self.mock.received), 2)
+
+    def test_read_only_command_between_paragraphs_is_only_an_example(self):
+        command = '<tool_call>\necho "ABC" > right.txt\n</tool_call>'
+        text = "Utilisez la commande suivante :\n\n" + command + "\n\nRelancez avec --workspace-write."
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.mock.received, self.mock.replies = [], [text, command]
+                status, raw = request(body(stream=stream, tools=[SHELL]), read)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), 1)
+                if stream:
+                    events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith("data:")]
+                    self.assertFalse(any("function_call" in e["type"] for e in events))
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    result = events[-1]["response"]
+                else:
+                    result = json.loads(raw)
+                [item] = result["output"]
+                self.assertEqual(item["type"], "message")
+                answer = item["content"][0]["text"]
+                self.assertEqual(answer, text + "\n\nLitorne did not send the embedded command for execution.")
+                if stream:
+                    self.assertEqual(answer, "".join(e["delta"] for e in events
+                                                     if e["type"] == "response.output_text.delta"))
+
+    def test_read_only_misplaced_shell_tool_name_never_reaches_the_client(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        invalid = "<tool_call>\nexec_command cat discarded.txt\n</tool_call>"
+        for retry in (SHELL_CALL, invalid):
+            with self.subTest(retry=retry):
+                self.mock.received, self.mock.replies = [], [invalid, retry]
+                status, raw = request(body(tools=[SHELL]), read)
+                self.assertEqual(len(self.mock.received), 2)
+                hint = self.mock.received[1][2]["messages"][-1]["content"]
+                self.assertIn("without the tool name", hint)
+                self.assertNotIn("discarded.txt", hint)
+                self.assertNotIn("discarded.txt", raw)
+                if retry == SHELL_CALL:
+                    self.assertEqual(status, 200)
+                    [call] = json.loads(raw)["output"]
+                    self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+                else:
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("function_call", raw)
+
+    def test_read_only_keeps_standalone_calls_and_confirms_a_final_call(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        intro = "Je vérifie le dossier.\n"
+        for headers, text, count in [(read, SHELL_CALL, 1), (read, intro + SHELL_CALL + "\n", 2),
+                                     (AUTH, intro + SHELL_CALL + "\nFin.", 2)]:
+            with self.subTest(text=text):
+                self.mock.received, self.mock.replies = [], [text, SHELL_CALL]
+                status, raw = request(body(tools=[SHELL]), headers)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), count)
+                call = json.loads(raw)["output"][-1]
+                self.assertEqual(call["type"], "function_call")
+                self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+
+    def test_read_only_example_rule_does_not_cover_other_tools_or_required_calls(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        self.mock.replies = [MIXED + "\nFin.", CALL]
+        status, raw = request(body(tools=[SHELL, TOOL]), read)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["output"][-1]["name"], TOOL["name"])
+        self.assertEqual(len(self.mock.received), 2)
+
+        self.mock.received, self.mock.replies = [], ["Introduction\n" + SHELL_CALL + "\nFin."]
+        status, raw = request(body(tools=[SHELL], tool_choice="required"), read)
+        self.assertEqual(status, 502)
+        self.assertNotIn("embedded command", raw)
+        self.assertEqual(len(self.mock.received), 1)
+
+    def test_read_only_example_rule_does_not_bypass_call_validation(self):
+        read = {**AUTH, "x-litorne-read-only": "1"}
+        for block in (SHELL_CALL + "\n" + SHELL_CALL, "<tool_call>\n\n</tool_call>"):
+            with self.subTest(block=block):
+                text = "Introduction\n" + block + "\nFin."
+                self.mock.received, self.mock.replies = [], [text, SHELL_CALL]
+                status, raw = request(body(tools=[SHELL]), read)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.mock.received), 2)
+                self.assertNotIn("embedded command", raw)
+                self.assertEqual(json.loads(raw)["output"][-1]["type"], "function_call")
 
     def test_mixed_call_confirmation_is_attempted_only_once_and_must_match(self):
         confirmations = {
@@ -682,6 +889,35 @@ class TestBridge(LocalBridge):
                 self.assertNotIn("private", hint)
                 self.assertNotIn(CALL, hint)
 
+    def test_read_only_retry_does_not_suggest_writing_chunks(self):
+        self.mock.replies = ["<tool_call>\ncat", SHELL_CALL]
+        self.mock.finish = ["length", "stop"]
+        status, _ = request(body(tools=[SHELL], max_output_tokens=1024),
+                            {**AUTH, "x-litorne-read-only": "1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.mock.received), 2)
+        hint = self.mock.received[-1][2]["messages"][-1]["content"]
+        self.assertIn("output limit", hint)
+        self.assertNotIn("large write", hint)
+
+    def test_read_only_shell_keeps_chunking_for_other_tools(self):
+        edit = {"type": "custom", "name": "edit"}
+        for tools in ([edit], [edit, SHELL]):
+            self.mock.received = []
+            self.mock.replies = ['<tool_call>{"name":"edit","input":"cut',
+                                 '<tool_call>{"name":"edit","input":"part"}</tool_call>']
+            self.mock.finish = ["length", "stop"]
+            status, raw = request(body(tools=tools, max_output_tokens=1024),
+                                  {**AUTH, "x-litorne-read-only": "1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["output"][0]["input"], "part")
+            rules = self.mock.received[0][2]["messages"][0]["content"]
+            self.assertNotIn("tee notes.txt", rules)
+            hint = self.mock.received[-1][2]["messages"][-1]["content"]
+            self.assertIn("chunk", hint)
+            self.assertEqual("For a large write" in hint, SHELL not in tools)
+            self.assertEqual("Shell commands are read-only" in hint, SHELL in tools)
+
     def test_truncated_write_uses_the_reserved_budget_to_request_a_smaller_chunk(self):
         for total, reserve in [(4096, 512), (1024, 256)]:
             with self.subTest(total=total):
@@ -825,6 +1061,25 @@ class TestBridge(LocalBridge):
                 if status == 200:
                     [call] = json.loads(raw)["output"]
                     self.assertEqual(json.loads(call["arguments"]), {"cmd": "pwd"})
+
+    def test_read_only_repeated_text_is_not_a_completed_answer(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.mock.chunks = [itertools.chain(["The bee "], itertools.repeat("goes to the hive and "))]
+                status, raw = request(body(stream=stream, tools=[SHELL]),
+                                      {**AUTH, "x-litorne-read-only": "1"})
+                self.assertEqual(status, 200 if stream else 502)
+                self.assertIn("kept repeating itself", raw)
+                if stream:
+                    self.assertIn("response.failed", raw)
+                    self.assertNotIn("response.completed", raw)
+
+    def test_read_only_header_without_a_shell_keeps_the_repetition_note(self):
+        self.mock.chunks = [itertools.chain(["The bee "], itertools.repeat("goes to the hive and "))]
+        status, raw = request(body(tools=[TOOL]), {**AUTH, "x-litorne-read-only": "1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["status"], "completed")
+        self.assertIn("Litorne stopped this reply", raw)
 
     def test_a_reply_that_repeats_itself_is_cut_early(self):
         note = "Litorne stopped this reply: Gemma was repeating itself."
@@ -1045,6 +1300,46 @@ class TestBridge(LocalBridge):
                    {"store": True}, {"max_output_tokens": -8}, {"tools": [TOOL, TOOL]}]:
             self.assertEqual(request(body(**kw))[0], 400, kw)
         self.assertEqual(self.mock.received, [])
+
+
+class TestResetClient(unittest.TestCase):
+    def test_reset_requires_a_bounded_ack_and_confirmed_rotation(self):
+        first, fresh = ("session_" + c * 32 for c in "ab")
+        ack = b'{"status":"reset"}'
+
+        class FakeBridge(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("X-Litorne-Session", self.server.session)
+                self.end_headers()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.server.session = confirmed
+                self.send_response(200)
+                for value in advertised:
+                    self.send_header("X-Litorne-Session", value)
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with http.server.HTTPServer(("127.0.0.1", 18087), FakeBridge) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for advertised, confirmed, payload in [
+                    ([fresh], fresh, ack.ljust(257)), ([fresh], fresh, b'{"status":"ok"}'),
+                    ([], fresh, ack), (["invalid"], "invalid", ack), ([fresh, fresh], fresh, ack),
+                    ([first], first, ack), ([fresh], first, ack),
+                ]:
+                    server.session = first
+                    result = subprocess.run([ROOT / "target/release/litorne", "--reset-session"],
+                                            env={"LITORNE_API_KEY": CLIENT}, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(CLIENT.encode(), result.stdout + result.stderr)
+            finally:
+                server.shutdown()
 
 
 if __name__ == "__main__":

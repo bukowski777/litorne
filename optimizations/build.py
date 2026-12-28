@@ -25,7 +25,9 @@ def verify(data, expected, label):
     return data
 
 
-def checkout(source, output):
+def checkout(source, output, *, fixed_dflash_costs=False, session_reset=False):
+    if session_reset and not fixed_dflash_costs:
+        raise ValueError("--session-reset requires --fixed-dflash-costs")
     # Only the named commit is imported. Local edits, hooks and untracked files stay behind.
     source = source.resolve(strict=True)
     output.mkdir(mode=0o700)
@@ -44,6 +46,11 @@ def checkout(source, output):
     git("apply", "--whitespace=error-all", PATCHES / "dflash.patch", PATCHES / "prefill.patch",
         PATCHES / "expert-selection.patch", PATCHES / "thinking.patch",
         PATCHES / "thinking-budget.patch", PATCHES / "interrupted-requests.patch")
+    git("apply", "--whitespace=error-all", PATCHES / "system-checkpoint.patch")
+    if fixed_dflash_costs:
+        git("apply", "--whitespace=error-all", PATCHES / "fixed-dflash-costs.patch")
+    if session_reset:
+        git("apply", "--whitespace=error-all", PATCHES / "session-reset.patch")
 
 
 def sentences(data):
@@ -78,13 +85,19 @@ def main():
     parser.add_argument("--tokenizer", type=Path, required=True, help="Gemma 4 tokenizer.json")
     parser.add_argument("--corpus", type=Path, required=True, help="French-GSD fr_gsd-ud-train.conllu")
     parser.add_argument("--output", type=Path, required=True, help="New directory for source and build")
+    parser.add_argument("--fixed-dflash-costs", action="store_true",
+                        help="Experiment: keep the M5 cost estimates fixed during speculative decoding")
+    parser.add_argument("--session-reset", action="store_true",
+                        help="Experiment F: enable explicit session reset with --fixed-dflash-costs")
     args = parser.parse_args()
+    if args.session_reset and not args.fixed_dflash_costs:
+        parser.error("--session-reset requires --fixed-dflash-costs")
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
         parser.error("--output must be a new directory")
     corpus = verify(args.corpus.read_bytes(), CORPUS, "French-GSD")
     tokenizer = verify(args.tokenizer.read_bytes(), TOKENIZER, "Gemma tokenizer")
-    checkout(args.source, output)
+    checkout(args.source, output, fixed_dflash_costs=args.fixed_dflash_costs, session_reset=args.session_reset)
     vocab = output / "Sources/ANEFieldfareHotpath" / VOCAB
     stock = verify(vocab.read_bytes(), STOCK, "Fieldfare vocabulary")
     vocab.write_bytes(vocabulary(stock, corpus, tokenizer))

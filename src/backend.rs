@@ -1,8 +1,12 @@
 use crate::events::{Events, REPEATED, Retry};
 use crate::request::append_hint;
 use crate::tools::{CUT, Check};
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, body::Bytes, client::conn::http1};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    client::conn::http1,
+};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::time::Instant;
@@ -136,7 +140,9 @@ pub async fn generate(
             Retry::Confirm(_) => "Check the requested task again. If a tool is needed, return only one complete <tool_call> block. Otherwise answer normally. Never execute quoted examples.".to_owned(),
             Retry::Answer(_) => "Stop here and do not run anything else. In one or two sentences, in the language of the request, tell the user what is done, and what is not.".to_owned(),
             Retry::Repair(problem) => {
-                let problem = if stopped && problem == CUT {
+                let problem = if events.tools.read_only_shell() && problem == CUT {
+                    "Keep the tool call short. Shell commands are read-only.".to_owned()
+                } else if stopped && problem == CUT {
                     format!("Do not write {} again: a reply cannot hold it. If you have not seen the exact lines to change, print them first with grep -n -A 9. Then change only them, with python3 - <<'EOF' and str.replace. Write it again only if the user asked to replace all of it with a short text.", events.tools.long.join(" or "))
                 } else if repeated && problem == CUT {
                     "Your last call never ended: it kept adding the same text. Choose a different and much shorter command, without comments. To write many equal lines, use a loop in python3 - <<'EOF'.".to_owned()
@@ -148,9 +154,14 @@ pub async fn generate(
         };
         if reason == "length" {
             let lines = (left / 32).clamp(1, 16);
+            let operation = if events.tools.read_only_shell() {
+                "If the tool accepts chunks"
+            } else {
+                "For a large write"
+            };
             hint.push_str(&format!(
                 " The previous call hit the output limit. This call has {left} tokens. \
-                 For a large write, send ONLY the next chunk of at most {lines} complete lines. \
+                 {operation}, send ONLY the next chunk of at most {lines} complete lines. \
                  Close the call with </tool_call> immediately after that chunk. \
                  Preserve prior work and wait for the result before continuing."
             ));
@@ -182,19 +193,18 @@ pub async fn generate(
     events.finish(&reason, &usage, &timings).await
 }
 
-async fn stream(
+const ENGINE: &str = "127.0.0.1:18086";
+
+async fn request(
+    addr: &'static str,
     key: &str,
-    body: &Value,
-    events: &mut Events,
-    thinking: Thinking,
-) -> Check<(String, Value, Value)> {
-    let socket = timeout(
-        Duration::from_secs(3),
-        TcpStream::connect("127.0.0.1:18086"),
-    )
-    .await
-    .map_err(|_| "Local model connection timeout")?
-    .map_err(|_| "Model unavailable")?;
+    endpoint: &str,
+    body: Option<&Value>,
+) -> Check<Response<Incoming>> {
+    let socket = timeout(Duration::from_secs(3), TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Local model connection timeout")?
+        .map_err(|_| "Model unavailable")?;
     let (mut client, connection) = timeout(
         Duration::from_secs(5),
         http1::handshake(TokioIo::new(socket)),
@@ -205,22 +215,102 @@ async fn stream(
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    let (builder, data) = match body {
+        Some(value) => (
+            Request::post(endpoint).header("Content-Type", "application/json"),
+            Bytes::from(value.to_string()),
+        ),
+        None => (Request::get(endpoint), Bytes::new()),
+    };
+    let request = builder
+        .header("Host", addr)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Connection", "close")
+        .body(Full::new(data))
+        .map_err(|_| BAD)?;
+    timeout(PREFILL_LIMIT, client.send_request(request))
+        .await
+        .map_err(|_| "Local model did not respond")?
+        .map_err(|_| "Local model connection failed")
+}
+
+pub const RESET: &str = "/v1/session/reset";
+
+async fn acknowledge_reset(response: Response<Incoming>) -> Check<()> {
+    if response.status() != 200 {
+        return Err("Session reset not confirmed. Check the bridge and Fieldfare build.");
+    }
+    let bytes = Limited::new(response.into_body(), 256)
+        .collect()
+        .await
+        .map_err(|_| BAD)?
+        .to_bytes();
+    if serde_json::from_slice::<Value>(&bytes).ok() != Some(serde_json::json!({"status":"reset"})) {
+        return Err("Missing reset acknowledgement");
+    }
+    Ok(())
+}
+
+pub async fn reset_session(key: &str) -> Check<()> {
+    let response = request(ENGINE, key, RESET, Some(&serde_json::json!({}))).await?;
+    acknowledge_reset(response).await
+}
+
+fn session_id(response: &Response<Incoming>) -> Check<String> {
+    const INVALID: &str = "Missing or invalid bridge session.";
+    let mut ids = response.headers().get_all("x-litorne-session").iter();
+    let id = ids
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("session_"))
+        .ok_or(INVALID)?;
+    if ids.next().is_some()
+        || id.len() != 32
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(INVALID);
+    }
+    Ok(id.to_owned())
+}
+
+async fn bridge_session(key: &str) -> Check<String> {
+    let response = request(crate::ADDR, key, "/v1/models", None).await?;
+    if response.status() != 200 {
+        return Err("Check the running bridge and LITORNE_API_KEY.");
+    }
+    session_id(&response)
+}
+
+/// Standalone client. Only the authenticated bridge talks to Fieldfare.
+pub async fn reset_command(key: &str) -> Check<()> {
+    let previous = bridge_session(key).await?;
+    let response = request(crate::ADDR, key, RESET, Some(&serde_json::json!({}))).await?;
+    if response.status() == 429 {
+        return Err("Model busy. Wait until the current request finishes.");
+    }
+    let current = session_id(&response);
+    acknowledge_reset(response).await?;
+    let current = current?;
+    if current == previous || bridge_session(key).await? != current {
+        return Err("Session change not confirmed.");
+    }
+    Ok(())
+}
+
+async fn stream(
+    key: &str,
+    body: &Value,
+    events: &mut Events,
+    thinking: Thinking,
+) -> Check<(String, Value, Value)> {
     let endpoint = match thinking {
         Thinking::Off => "/v1/chat/completions".to_owned(),
         Thinking::On => "/v1/chat/completions/thinking".to_owned(),
         Thinking::Capped(n) => format!("/v1/chat/completions/thinking/{n}"),
     };
-    let request = Request::post(endpoint)
-        .header("Host", "127.0.0.1:18086")
-        .header("Authorization", format!("Bearer {key}"))
-        .header("Content-Type", "application/json")
-        .header("Connection", "close")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .map_err(|_| BAD)?;
-    let res = timeout(PREFILL_LIMIT, client.send_request(request))
-        .await
-        .map_err(|_| "Local model did not respond")?
-        .map_err(|_| "Local model connection failed")?;
+    let res = request(ENGINE, key, &endpoint, Some(body)).await?;
     if thinking != Thinking::Off && res.status() == 404 {
         return Err("Thinking requires the updated Fieldfare engine. Rebuild the M5 profile.");
     }

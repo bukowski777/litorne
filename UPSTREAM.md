@@ -1,6 +1,6 @@
 # Credits and provenance
 
-[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. This repository includes six optional Swift patches and a reproducible build recipe. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
+[Litorne](README.md) is a standalone Rust adapter with a Python launcher. It communicates with a separately installed Fieldfare server over HTTP. The optional build recipe applies seven Swift patches by default and offers two additional patches for experiments. The full engine, weights, training corpus, generated ranking, compiled dependencies and Apple SDK files remain external. Litorne is independent of the upstream maintainers.
 
 ## Reference environment
 
@@ -16,7 +16,13 @@
 
 ## Optional engine changes
 
-The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch), [partial expert selection](optimizations/fieldfare/expert-selection.patch), [chunked prefill](optimizations/fieldfare/prefill.patch), [optional Gemma Thinking](optimizations/fieldfare/thinking.patch), [its budget](optimizations/fieldfare/thinking-budget.patch) and [a cache that survives interrupted requests](optimizations/fieldfare/interrupted-requests.patch) to the pinned ANE Fieldfare revision. The patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
+The experimental flag `--fixed-dflash-costs` adds a separate [scheduling change and tests](optimizations/fieldfare/fixed-dflash-costs.patch) to the same pinned revision under the same license. The default build skips this patch.
+
+The [draft vocabulary diagnostic and its Metal test](optimizations/fieldfare/diagnostic-draft-reset.patch) use that same revision and license. The build script never applies this research patch.
+
+The optional [F patch and tests](optimizations/fieldfare/session-reset.patch) target the same Fieldfare revision under Apache 2.0. F reuses the vocabulary restoration code and Metal test from the diagnostic. An authenticated request under the engine's generation gate explicitly resets both token lists, the prefix, the system checkpoint and the decoder positions. Build F with both [experimental flags](optimizations/README.md#explicit-session-reset).
+
+The [M5 recipe](optimizations/README.md) applies [DFlash settings](optimizations/fieldfare/dflash.patch), [partial expert selection](optimizations/fieldfare/expert-selection.patch), [chunked prefill](optimizations/fieldfare/prefill.patch), [optional Gemma Thinking](optimizations/fieldfare/thinking.patch), [its budget](optimizations/fieldfare/thinking-budget.patch), [a cache that survives interrupted requests](optimizations/fieldfare/interrupted-requests.patch) and [a system KV checkpoint](optimizations/fieldfare/system-checkpoint.patch) to the pinned ANE Fieldfare revision. The patches mark the Litorne changes. They retain the upstream Apache 2.0 terms and [third-party notices](optimizations/fieldfare/THIRD_PARTY_NOTICES.md).
 
 The generator tokenizes the training sentences in UD French-GSD, ranks the IDs by frequency and merges them into the Fieldfare vocabulary. The derived ranking is under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Keep the source credit, license link and description of the transformation with any redistributed ranking. See the [benchmark](docs/benchmark.md) for the conditions of the measurements.
 

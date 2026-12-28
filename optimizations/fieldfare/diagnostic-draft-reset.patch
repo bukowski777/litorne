@@ -1,0 +1,92 @@
+diff --git a/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift b/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
+--- a/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
++++ b/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
+@@ -26,6 +26,7 @@
+     let ids: any MTLBuffer
+     private(set) var count = 0
+     private var member: [Bool]
++    private let initialIDs: [UInt32]
+
+     /// nil when the runtime ships no list for a `vocab`-token vocabulary.
+     static func shipped(vocab: Int) -> URL? {
+@@ -55,7 +56,15 @@
+         self.ids = try device.newBuffer(length: Self.capacity * MemoryLayout<UInt32>.size,
+                                         options: .storageModeShared)
+         member = Array(repeating: false, count: vocab)
+-        insert(ranked.prefix(shipped))
++        initialIDs = Array(ranked.prefix(shipped))
++        insert(initialIDs)
++    }
++
++    /// Between requests, with no draft work in flight.
++    func resetLearnedTokens() {
++        count = 0
++        member = Array(repeating: false, count: member.count)
++        insert(initialIDs)
+     }
+
+     func contains(_ token: UInt32) -> Bool { Int(token) < member.count && member[Int(token)] }
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+@@ -35,6 +35,11 @@
+     let hotVocabulary: HotVocabulary?
+     // Litorne: expands the hot vocabulary used by the local optimized profile.
+     static let hotVocabularyCount = 32 * 1024
++
++    package func resetLearnedVocabulary() {
++        hotVocabulary?.resetLearnedTokens()
++    }
++
+     /// Rows one projection dispatch takes; longer context updates loop.
+     static let maxRows = DequantInt4GEMV.maxBatchRows
+     /// The ring's size when no prefill needs more.
+diff --git a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+--- a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+@@ -80,6 +80,11 @@
+
+     public func complete(promptIDs: [Int32], config: GenerationConfig,
+                          onProgress: (RawDecodeProgress) -> Void) async throws -> EngineCompletion {
++        // Diagnostic I: the standalone turn between system-guided clients
++        // starts with the shipped draft vocabulary. Leave KV reuse unchanged.
++        if let cached, cached.tokens.starts(with: systemStart), !promptIDs.starts(with: systemStart) {
++            drafter?.resetLearnedVocabulary()
++        }
+         let prefill = PrefillRuntimeConfig.production(
+             chunkTokens: PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptIDs.count,
+                                                               cap: maxPrefillChunkTokens))
+diff --git a/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift b/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift
+@@ -0,0 +1,29 @@
++import Foundation
++import Metal
++import Testing
++@testable import ANEFieldfareHotpath
++
++@Suite struct HotVocabularyIsolationTests {
++    @Test func resetRestoresRankedIDsAndMembership() throws {
++        let device = try #require(MTLCreateSystemDefaultDevice())
++        let url = try #require(HotVocabulary.shipped(vocab: 262144))
++        let list = try HotVocabulary(url: url, vocab: 262144, device: device,
++                                     shipped: DFlashDrafter.hotVocabularyCount)
++        func ids() -> [UInt32] {
++            (0..<list.count).map { unsafe list.ids.contents().load(fromByteOffset: $0 * 4, as: UInt32.self) }
++        }
++        let base = ids()
++        let newToken = try #require((0..<UInt32(262144)).first { !list.contains($0) })
++        #expect(base.count == DFlashDrafter.hotVocabularyCount)
++        for _ in 0..<2 {
++            list.insert([newToken, newToken])
++            #expect(list.contains(newToken))
++            #expect(list.count == base.count + 1)
++            list.resetLearnedTokens()
++            #expect(!list.contains(newToken))
++            #expect(list.count == base.count)
++            #expect(ids().elementsEqual(base))
++            #expect(base.allSatisfy(list.contains))
++        }
++    }
++}

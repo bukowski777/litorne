@@ -15,6 +15,22 @@ import build  # noqa: E402
 
 
 class Optimizations(unittest.TestCase):
+    def test_session_reset_only_in_explicit_fixed_build(self):
+        reset = build.PATCHES / "session-reset.patch"
+        with tempfile.TemporaryDirectory() as work, patch.object(build.subprocess, "run") as run, \
+                patch.object(Path, "read_bytes"), patch.object(build, "verify"):
+            source = Path(work)
+            for name, fixed in [("default", False), ("fixed", True)]:
+                build.checkout(source, source / name, fixed_dflash_costs=fixed)
+                self.assertFalse(any(reset in call.args[0] for call in run.call_args_list))
+            with self.assertRaises(ValueError):
+                build.checkout(source, source / "unsupported", session_reset=True)
+            self.assertFalse((source / "unsupported").exists())
+            build.checkout(source, source / "f", fixed_dflash_costs=True, session_reset=True)
+            self.assertTrue(reset.is_file())
+            self.assertIn(build.PATCHES / "fixed-dflash-costs.patch", run.call_args_list[-2].args[0])
+            self.assertEqual(run.call_args.args[0][-3:], ["apply", "--whitespace=error-all", reset])
+
     def test_merge_keeps_prefix_ties_and_stock_fallback(self):
         # 70,009 and 70,004 tie. The first one seen wins.
         counts = Counter([70_009, 70_004, 70_006, 70_006, 2, 2, 2, 70_003])
@@ -43,6 +59,19 @@ class Optimizations(unittest.TestCase):
                 build.checkout(folder, folder)
             run.assert_not_called()
             self.assertEqual(sentinel.read_bytes(), b"untouched")
+
+    def test_fixed_cost_patch_is_opt_in_and_applied_last(self):
+        fixed = build.PATCHES / "fixed-dflash-costs.patch"
+        self.assertTrue(fixed.is_file())
+        with tempfile.TemporaryDirectory() as work, patch.object(build.subprocess, "run") as run, \
+                patch.object(Path, "read_bytes"), patch.object(build, "verify"):
+            source = Path(work)
+            build.checkout(source, source / "normal")
+            self.assertFalse(any(fixed in call.args[0] for call in run.call_args_list))
+            run.reset_mock()
+            build.checkout(source, source / "fixed", fixed_dflash_costs=True)
+            self.assertEqual(run.call_args.args[0][-3:], ["apply", "--whitespace=error-all", fixed])
+            self.assertIn(build.PATCHES / "system-checkpoint.patch", run.call_args_list[-2].args[0])
 
     def test_unrelated_local_repository_cannot_supply_the_build(self):
         with tempfile.TemporaryDirectory() as work:

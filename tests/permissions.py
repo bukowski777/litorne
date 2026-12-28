@@ -5,6 +5,7 @@ import http.server
 import json
 from pathlib import Path
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,61 @@ class Permissions(protocol.LocalBridge):
             self.assertEqual(run({}).returncode, 0)
             self.assertNotIn("mcp__math", self.mock.received[0][2]["messages"][0]["content"])
 
+    def test_alexandrie_only_on_the_requesting_client(self):
+        with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
+            config = Path(root) / ".config/litorne/mcp.json"
+            config.parent.mkdir(parents=True, mode=0o700)
+            project = Path(root) / "project"
+            project.mkdir()
+            # The trusted launcher, like the real library, supplies its own sandbox.
+            launcher = Path(root) / "library"
+            marker = project / "server-write"
+            check = ("import os,runpy,sys\n"
+                     "assert os.getcwd() == '/' and 'LITORNE_API_KEY' not in os.environ\n"
+                     "try: open(sys.argv[1], 'x').close()\n"
+                     "except PermissionError: pass\n"
+                     "else: sys.exit(1)\n"
+                     "runpy.run_path(sys.argv[2], run_name='__main__')")
+            command = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
+                       sys.executable, "-I", "-B", "-c", check, str(marker), str(protocol.ROOT / "tests/mcp_server.py")]
+            launcher.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
+            launcher.chmod(0o700)
+            server = {"command": str(launcher), "enabled_tools": ["zim_search", "zim_health"]}
+            config.write_text(json.dumps({"mcp_servers": {
+                "alexandrie": server, "not_requested": {"command": "/missing", "required": True}
+            }}))
+            config.chmod(0o600)
+
+            def client(*flags):
+                self.mock.received = []
+                # Substitute only the account lookup. Never access a personal MCP profile.
+                bootstrap = ("import sys; sys.path.insert(0,sys.argv.pop(1)); import launch; "
+                             "launch.account_home = launch.Path.home; sys.exit(launch.main())")
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", bootstrap, str(protocol.ROOT), "--connect", "--json",
+                     *flags, "Search the library for Atlas."], cwd=project, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=30, env={"HOME": root, "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
+                                                         "LITORNE_API_KEY": protocol.CLIENT})
+                self.assertEqual(result.returncode, 0, result.stderr[:300])
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                return [(e["item"]["server"], e["item"]["tool"], e["item"]["status"]) for e in events
+                        if e["type"] == "item.completed" and e["item"]["type"] == "mcp_tool_call"]
+
+            self.mock.replies = ['<tool_call>{"name":"mcp__alexandrie.zim_health","arguments":{}}</tool_call>',
+                                 '<tool_call>{"name":"mcp__alexandrie.zim_search","arguments":{"query":"Atlas"}}</tool_call>',
+                                 "OK"]
+            for mode in ([], ["--workspace-write"]):
+                self.assertEqual(client("--alexandrie", *mode), [("alexandrie", "zim_health", "completed"),
+                                                                 ("alexandrie", "zim_search", "completed")])
+                self.assertFalse(marker.exists())
+                messages = self.mock.received[-1][2]["messages"]
+                self.assertIn("fixture-library-ready", str(messages))
+                self.assertIn("fixture.zim A/Atlas", messages[-1]["content"])
+                self.assertNotIn("mcp__alexandrie.double", messages[0]["content"])
+            self.mock.replies = ["OK"]
+            self.assertEqual(client(), [])
+            self.assertNotIn("mcp__alexandrie", self.mock.received[0][2]["messages"][0]["content"])
+
     def test_project_instructions_reach_the_model(self):
         with tempfile.TemporaryDirectory(dir=protocol.ROOT / "target") as root:
             rule = "Rule " + secrets.token_hex(8)
@@ -198,9 +254,17 @@ class Permissions(protocol.LocalBridge):
         events = [json.loads(line) for line in client.stdout.splitlines()]
         self.assertEqual(events[-1]["type"], "turn.completed")
         self.assertEqual(len(self.mock.received), len(commands) + 1)
+        for _, _, request in self.mock.received:
+            rules = request["messages"][0]["content"]
+            self.assertEqual("tee notes.txt" in rules, write)
+            self.assertEqual("run ls and read" in rules, write)
         outputs = [req["messages"][-1]["content"].split("\n", 1)[1]
                    for _, _, req in self.mock.received[1:]]
         self.assertIn(proof, outputs[0])
+        self.assertEqual("```text" in outputs[0], not write)
+        self.assertEqual("Process exited with code 0" in outputs[0], write)
+        if not write:
+            self.assertNotIn("```text", outputs[1])  # Denied write.
         if write:
             self.assertEqual((work / "note.txt").read_text(), "helloworld")
             self.assertEqual((work / "test.svg").read_text(), "<svg><mask><rect/></mask></svg>\n")

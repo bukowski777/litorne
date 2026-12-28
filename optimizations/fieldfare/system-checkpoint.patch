@@ -1,0 +1,213 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+index 47526fa..d43fef5 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+@@ -157,6 +157,12 @@ public final class DFlashDrafter {
+         setContext(length)
+     }
+
++    var prefixBuffers: [(any MTLBuffer, Int)] {
++        (kCache + vCache).map { ($0, config.kvWidth * 2) }
++    }
++
++    func restoredPrefix(_ length: Int) { setContext(length) }
++
+     public func reset() { setContext(0) }
+
+     private func setContext(_ length: Int) {
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+index e65abfd..7e4a52b 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+@@ -272,3 +272,55 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
+                             stepSeconds: Date().timeIntervalSince(started))
+     }
+ }
++
++extension SpeculativeDecoder {
++    /// Single-engine, GPU-only copy of both K/V sets. Never serialize it.
++    public struct Checkpoint {
++        fileprivate let target: ObjectIdentifier
++        fileprivate let draft: ObjectIdentifier
++        fileprivate let count: Int
++        fileprivate let storage: any MTLBuffer
++    }
++
++    public func checkpoint(count: Int) -> Checkpoint? {
++        let kv = runner.kv
++        guard count > 0, count <= 2048, count <= kv.position, count <= drafter.contextLength,
++              kv.highWaterPosition <= kv.prefixCapacity,
++              kv.highWaterPosition <= (drafter.cacheCapacity.min() ?? 0) else { return nil }
++        let bytes = (kv.prefixBuffers + drafter.prefixBuffers).reduce(0) { $0 + $1.1 * count }
++        guard let storage = runner.device.makeBuffer(length: bytes, options: .storageModePrivate)
++            else { return nil }
++        let saved = Checkpoint(target: ObjectIdentifier(runner), draft: ObjectIdentifier(drafter),
++                               count: count, storage: storage)
++        return transfer(saved, restoring: false) ? saved : nil
++    }
++
++    public func restore(_ saved: Checkpoint) -> Bool {
++        guard saved.target == ObjectIdentifier(runner), saved.draft == ObjectIdentifier(drafter)
++            else { return false }
++        reset()
++        guard transfer(saved, restoring: true) else { return false }
++        runner.kv.advance(by: saved.count)
++        drafter.restoredPrefix(saved.count)
++        return true
++    }
++
++    private func transfer(_ saved: Checkpoint, restoring: Bool) -> Bool {
++        guard let cb = try? runner.makeCommandBuffer(),
++              let blit = try? cb.makeTracedBlitEncoder() else { return false }
++        var offset = 0
++        for (live, stride) in runner.kv.prefixBuffers + drafter.prefixBuffers {
++            let bytes = saved.count * stride
++            if restoring {
++                blit.copy(from: saved.storage, sourceOffset: offset, to: live, destinationOffset: 0, size: bytes)
++            } else {
++                blit.copy(from: live, sourceOffset: 0, to: saved.storage, destinationOffset: offset, size: bytes)
++            }
++            offset += bytes
++        }
++        blit.endEncoding()
++        cb.commit()
++        cb.waitUntilCompleted()
++        return cb.status == .completed
++    }
++}
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+index d01d8f1..84e6e37 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+@@ -37,7 +37,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
+
+     private let model: Model
+     private let ctx: MetalContext
+-    private let kv: KVCacheManager
++    let kv: KVCacheManager
+     private let cfg: ArchConfig
+
+     // Kernels
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift b/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
+index e36ab81..4b68e49 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/KVCache/KVCacheManager.swift
+@@ -126,6 +126,12 @@ public final class KVCacheManager {
+     /// interrupted step never advances the cursor, yet may have wrapped the rings.
+     public func reserve(through end: Int) { highWaterPosition = max(highWaterPosition, end) }
+
++    // A snapshot copies the unwrapped prefix, never stale ring slots.
++    var prefixCapacity: Int { capacityTokens.min() ?? 0 }
++    var prefixBuffers: [(any MTLBuffer, Int)] {
++        Array(zip(kBuffers + vBuffers, strides + strides))
++    }
++
+     /// Maximum safe rewind before a reused SWA ring slot could become visible.
+     public var maxRewindTokens: Int {
+         var slack = maxContext
+diff --git a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+index 93fcc55..08a4e49 100644
+--- a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+@@ -45,6 +45,9 @@ public final class ModelEngine: CompletionEngine {
+     /// written concurrently.
+     private var cached: (tokens: [Int32], path: String)?
+
++    private var systemCache: (tokens: [Int32], state: SpeculativeDecoder.Checkpoint)?
++    private lazy var systemStart = tokenizer.encode("<bos><|turn>system", addBOS: false)
++
+     public var hasDrafter: Bool { drafter != nil }
+
+     public init(options: Options, tokenizer: GFTokenizer) async throws {
+@@ -108,6 +111,20 @@ public final class ModelEngine: CompletionEngine {
+             // The prompt's last token is always prefilled, for its seed.
+             reuse = min(zip(cached.tokens, promptIDs).prefix { $0.0 == $0.1 }.count, promptIDs.count - 1)
+         }
++        // Only a complete, identical leading system turn in this engine.
++        // Prefer live KV whenever its longer prefix is still rewindable.
++        var systemCount = 0
++        if path == "speculative", let speculative,
++           promptIDs.starts(with: systemStart),
++           let end = promptIDs.prefix(2048).firstIndex(of: tokenizer.endOfTurnID),
++           end + 1 < promptIDs.count {
++            systemCount = end + 1
++            if let saved = systemCache, saved.tokens.count == systemCount,
++               promptIDs.starts(with: saved.tokens),
++               (reuse < systemCount || !speculative.canReuse(prefix: reuse)) {
++                reuse = speculative.restore(saved.state) ? systemCount : 0
++            }
++        }
+         cached = nil
+         var promptRead = false
+         let result: RawDecodeResult
+@@ -133,6 +150,11 @@ public final class ModelEngine: CompletionEngine {
+         }
+         if result.kvBackedTokenIDs.count == result.kvPosition {
+             cached = (result.kvBackedTokenIDs, path)
++            if systemCount > 0, let speculative, systemCache == nil,
++               result.kvBackedTokenIDs.starts(with: promptIDs.prefix(systemCount)),
++               let state = speculative.checkpoint(count: systemCount) {
++                systemCache = (Array(promptIDs.prefix(systemCount)), state)
++            }
+         }
+         return EngineCompletion(result: result, decodePath: path)
+     }
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+index 7fa4ab7..c847564 100644
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+@@ -114,3 +114,54 @@ struct DFlashSpeculativeTests {
+         }
+     }
+ }
++
++extension DFlashSpeculativeTests {
++    @Test func litorneRestoresTargetAndDraft() async throws {
++        let context = try MetalContext()
++        let model = try Model.load(directoryURL: try #require(installedCheckpointURL), device: context.device)
++        let runner = try RealForwardRunner(model: model, context: context, maxContext: 8192)
++        let draft = try await DFlashDrafter(directory: try #require(installedDrafterURL), model: model,
++                                             context: context, maxContext: 8192)
++        let decoder = try SpeculativeDecoder(runner: runner, drafter: draft)
++        let logits = try #require(context.device.makeBuffer(length: model.config.vocabSize * 2,
++                                                             options: .storageModeShared))
++        #expect(decoder.checkpoint(count: 1) == nil)
++        let expected = try await decode(decoder, prompt: chatPrompt, count: 16, logits: logits)
++        let n = chatPrompt.count - 1
++        // Greedy output alone cannot detect missing draft rows. Compare both sets.
++        func prefixBytes() throws -> Data {
++            let buffers = runner.kv.prefixBuffers + draft.prefixBuffers
++            let length = buffers.reduce(0) { $0 + n * $1.1 }
++            let copy = try #require(context.device.makeBuffer(length: length, options: .storageModeShared))
++            let cb = try runner.makeCommandBuffer()
++            let blit = try #require(cb.makeBlitCommandEncoder())
++            var offset = 0
++            for (buffer, stride) in buffers {
++                blit.copy(from: buffer, sourceOffset: 0, to: copy, destinationOffset: offset, size: n * stride)
++                offset += n * stride
++            }
++            blit.endEncoding()
++            cb.commit()
++            cb.waitUntilCompleted()
++            try #require(cb.status == .completed)
++            return unsafe Data(bytes: copy.contents(), count: length)
++        }
++        let bytes = try prefixBytes()
++        let saved = try #require(decoder.checkpoint(count: n))
++        decoder.reset()
++        #expect(!decoder.canReuse(prefix: n))
++        _ = try await decode(decoder, prompt: Array(chatPrompt.reversed()), count: 4, logits: logits)
++        let changed = try prefixBytes()
++        #expect(changed != bytes)
++        runner.kv.reserve(through: runner.kv.prefixCapacity + 1)
++        #expect(decoder.checkpoint(count: n) == nil)
++        #expect(decoder.restore(saved))
++        let restored = try prefixBytes()
++        #expect(restored == bytes)
++        #expect(decoder.canReuse(prefix: n))
++        #expect(draft.contextLength == n)
++        try decoder.rewindForReuse(to: n)
++        let reply = try await decode(decoder, prompt: chatPrompt, from: n, count: 16, logits: logits)
++        #expect(reply == expected)
++    }
++}

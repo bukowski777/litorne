@@ -14,8 +14,18 @@ def reply(request):
             {"name": "double", "description": "Return twice the integer n.",
              "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}},
                              "required": ["n"], "additionalProperties": False}},
-            {"name": "hidden", "inputSchema": {"type": "object"}}
+            {"name": "hidden", "inputSchema": {"type": "object"}},
+            {"name": "zim_health", "description": "Check the offline archives.",
+             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+            {"name": "zim_search", "description": "Search the offline archives.",
+             "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}},
+                             "required": ["query"], "additionalProperties": False}},
         ]}
+    elif method == "tools/call" and request["params"]["name"] == "zim_health":
+        result = {"content": [{"type": "text", "text": "fixture-library-ready"}]}
+    elif method == "tools/call" and request["params"]["name"] == "zim_search":
+        query = request["params"]["arguments"]["query"]
+        result = {"content": [{"type": "text", "text": "fixture.zim A/" + query}]}
     elif method == "tools/call" and request["params"]["name"] == "double":
         number = request["params"]["arguments"]["n"]
         result = {"content": [{"type": "text", "text": "double=" + str(number * 2)}]}

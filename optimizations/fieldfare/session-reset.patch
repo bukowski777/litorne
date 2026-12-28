@@ -1,0 +1,310 @@
+diff --git a/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift b/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
+--- a/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
++++ b/Sources/ANEFieldfareHotpath/Kernels/Fusions/HotVocabulary.swift
+@@ -26,6 +26,7 @@
+     let ids: any MTLBuffer
+     private(set) var count = 0
+     private var member: [Bool]
++    private let initialIDs: [UInt32]
+
+     /// nil when the runtime ships no list for a `vocab`-token vocabulary.
+     static func shipped(vocab: Int) -> URL? {
+@@ -55,7 +56,15 @@
+         self.ids = try device.newBuffer(length: Self.capacity * MemoryLayout<UInt32>.size,
+                                         options: .storageModeShared)
+         member = Array(repeating: false, count: vocab)
+-        insert(ranked.prefix(shipped))
++        initialIDs = Array(ranked.prefix(shipped))
++        insert(initialIDs)
++    }
++
++    /// Between requests, with no draft work in flight.
++    func resetLearnedTokens() {
++        count = 0
++        member = Array(repeating: false, count: member.count)
++        insert(initialIDs)
+     }
+
+     func contains(_ token: UInt32) -> Bool { Int(token) < member.count && member[Int(token)] }
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/DFlashDrafter.swift
+@@ -164,6 +164,11 @@
+     func restoredPrefix(_ length: Int) { setContext(length) }
+
+     public func reset() { setContext(0) }
++
++    package func resetSession() {
++        reset()
++        hotVocabulary?.resetLearnedTokens()
++    }
+
+     private func setContext(_ length: Int) {
+         contextLength = length
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+--- a/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/Inference/RealForwardRunner.swift
+@@ -408,6 +408,11 @@
+     public func reset() {
+         kv.reset()
+         prefillChunkState.markCommitted()
++    }
++
++    package func resetSession() {
++        reset()
++        hotVocabulary?.resetLearnedTokens()
+     }
+
+     /// Maximum rows one `verify` call accepts.
+diff --git a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+--- a/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/CompletionBackend.swift
+@@ -154,6 +154,7 @@
+ public protocol CompletionBackend: Sendable {
+     var maxContext: Int { get }
+     var queueStatus: GenerationGate.Status { get }
++    func resetSession() throws
+     /// Templates and tokenizes; refuses an empty prompt (400) and one that
+     /// leaves no room to generate (413).
+     func prepare(_ prompt: PromptSource) throws -> PreparedPrompt
+@@ -171,6 +172,7 @@
+ /// Not `Sendable` — it holds Metal buffers. `SerializedBackend` lets one
+ /// task at a time use it, behind its `GenerationGate`.
+ public protocol CompletionEngine: AnyObject {
++    func resetSession()
+     func complete(promptIDs: [Int32], config: GenerationConfig,
+                   onProgress: (RawDecodeProgress) -> Void) async throws -> EngineCompletion
+ }
+@@ -226,6 +228,13 @@
+     }
+
+     public var queueStatus: GenerationGate.Status { gate.status }
++
++    public func resetSession() throws {
++        guard gate.tryAcquire() else { throw APIError.busy }
++        defer { gate.release() }
++        try Task.checkCancellation()
++        cell.engine.resetSession()
++    }
+
+     public func prepare(_ prompt: PromptSource) throws -> PreparedPrompt {
+         let ids: [Int32]
+diff --git a/Sources/ANEFieldfareServerCore/Engine/GenerationGate.swift b/Sources/ANEFieldfareServerCore/Engine/GenerationGate.swift
+--- a/Sources/ANEFieldfareServerCore/Engine/GenerationGate.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/GenerationGate.swift
+@@ -44,6 +44,15 @@
+
+     public var status: Status {
+         state.withLock { Status(running: $0.running, waiting: $0.waiters.count) }
++    }
++
++    /// Session changes must never be queued behind a generation.
++    func tryAcquire() -> Bool {
++        state.withLock { state in
++            guard !state.running, state.waiters.isEmpty else { return false }
++            state.running = true
++            return true
++        }
+     }
+
+     public func acquire() async throws {
+diff --git a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+--- a/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
++++ b/Sources/ANEFieldfareServerCore/Engine/ModelEngine.swift
+@@ -76,6 +76,14 @@
+         self.maxPrefillChunkTokens = maxChunk
+         self.context = context
+         self.runner = runner
++    }
++
++    /// Called only under the generation gate, between independent conversations.
++    public func resetSession() {
++        cached = nil
++        systemCache = nil
++        runner.resetSession()
++        drafter?.resetSession()
+     }
+
+     public func complete(promptIDs: [Int32], config: GenerationConfig,
+diff --git a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+--- a/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
++++ b/Sources/ANEFieldfareServerCore/OpenAI/OpenAIService.swift
+@@ -43,6 +43,7 @@
+
+     enum Route: Equatable {
+         case health
++        case resetSession
+         case models
+         case model(String)
+         case chatCompletions
+@@ -58,6 +59,7 @@
+         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+         switch path {
+         case "/health", "/v1/health": return .health
++        case "/v1/session/reset": return .resetSession
+         case "/v1/models": return .models
+         case "/v1/chat/completions/thinking": return .thinkingChat(nil)
+         case "/v1/chat/completions": return .chatCompletions
+@@ -83,7 +85,7 @@
+     static func allowedMethods(_ route: Route) -> [String] {
+         switch route {
+         case .health, .models, .model: return ["GET", "HEAD", "OPTIONS"]
+-        case .chatCompletions, .thinkingChat, .completions: return ["POST", "OPTIONS"]
++        case .chatCompletions, .thinkingChat, .completions, .resetSession: return ["POST", "OPTIONS"]
+         case .notFound: return []
+         }
+     }
+@@ -160,7 +162,9 @@
+                                        message: "\(request.method) is not allowed on \(request.path)"),
+                               headers: headers)
+         }
+-        if route != .health, !Self.authorized(request, apiKey: configuration.apiKey) {
++        let missingResetKey = route == .resetSession &&
++            (configuration.apiKey?.isEmpty != false || request.headers.values("Authorization").count != 1)
++        if missingResetKey || (route != .health && !Self.authorized(request, apiKey: configuration.apiKey)) {
+             var headers = HTTPHeaders()
+             headers.add("WWW-Authenticate", "Bearer")
+             return await fail(APIError(status: 401, code: "invalid_api_key",
+@@ -169,6 +173,22 @@
+         }
+
+         switch route {
++        case .resetSession:
++            guard request.headers["Origin"] == nil, request.headers["Sec-Fetch-Site"] == nil else {
++                return await fail(APIError(status: 403, code: "forbidden", message: "local clients only"))
++            }
++            guard request.headers.values("Content-Type").map({ $0.lowercased() }) == ["application/json"],
++                  request.headers["Content-Encoding"] == nil, request.body == Data("{}".utf8) else {
++                return await fail(.badRequest("expected an empty JSON object"))
++            }
++            do {
++                try backend.resetSession()
++                return await send(json(["status": "reset"]))
++            } catch let error as APIError {
++                return await fail(error)
++            } catch {
++                return await fail(.busy)
++            }
+         case .health:
+             let status = backend.queueStatus
+             let body: [String: any Sendable] = [
+diff --git a/Tests/ANEFieldfareServerTests/PromptParityTests.swift b/Tests/ANEFieldfareServerTests/PromptParityTests.swift
+--- a/Tests/ANEFieldfareServerTests/PromptParityTests.swift
++++ b/Tests/ANEFieldfareServerTests/PromptParityTests.swift
+@@ -6,6 +6,7 @@
+
+ /// An engine that is never asked to generate: `prepare` alone is under test.
+ private final class IdleEngine: CompletionEngine {
++    func resetSession() {}
+     struct Unused: Error {}
+     func complete(promptIDs: [Int32], config: GenerationConfig,
+                   onProgress: (RawDecodeProgress) -> Void) async throws -> EngineCompletion {
+diff --git a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+--- a/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
++++ b/Tests/ANEFieldfareServerTests/ServerIntegrationTests.swift
+@@ -249,6 +249,51 @@
+ }
+
+ extension ServerIntegrationTests {
++    @Test func litorneSessionResetRequiresAuthAndDoesNotGenerate() async throws {
++        let server = try await ScriptedServer.start(apiKey: "test")
++        defer { server.server.stop() }
++        let path = "/v1/session/reset"
++        let auth = ["Authorization": "Bearer test"]
++        #expect(try await get(server, path, headers: auth).0 == 405)
++        #expect(try await post(server, path, "{}").0 == 401)
++        #expect(try await post(server, path, "{}", headers: ["Authorization": "Bearer other"]).0 == 401)
++        #expect(try await post(server, path, "[]", headers: auth).0 == 400)
++        #expect(try await post(server, path, chatBody(), headers: auth).0 == 400)
++        var browser = auth
++        browser["Origin"] = "https://invalid.example"
++        #expect(try await post(server, path, "{}", headers: browser).0 == 403)
++        #expect(server.probe.counts.resets == 0)
++        for n in 1...2 {
++            let (code, _, body) = try await post(server, path, "{}", headers: auth)
++            #expect(code == 200)
++            #expect(try jsonObject(body)["status"] as? String == "reset")
++            #expect(server.probe.counts.resets == n)
++        }
++        #expect(server.probe.counts.started == 0)
++    }
++
++    @Test func litorneSessionResetRejectsUnkeyedServers() async throws {
++        let server = try await ScriptedServer.start()
++        defer { server.server.stop() }
++        #expect(try await post(server, "/v1/session/reset", "{}").0 == 401)
++        #expect(server.probe.counts.resets == 0)
++    }
++
++    @Test func litorneSessionResetNeverQueuesBehindGeneration() async throws {
++        let server = try await ScriptedServer.start(repeats: true, delay: .milliseconds(20), apiKey: "test")
++        defer { server.server.stop() }
++        let json = chatBody(#","stream":true"#)
++        let request = "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test\r\n"
++            + "Content-Length: \(json.utf8.count)\r\n\r\n\(json)"
++        let running = RawClient(port: server.port)
++        defer { running.close() }
++        try await running.send(request)
++        _ = try await running.read(through: #""content":"Hello""#)
++        let status = try await post(server, "/v1/session/reset", "{}", headers: ["Authorization": "Bearer test"]).0
++        #expect(status == 503)
++        #expect(server.probe.counts.resets == 0)
++    }
++
+     @Test func litorneThinkingRouteRequiresAuthentication() async throws {
+         let server = try await ScriptedServer.start(apiKey: "test")
+         defer { server.server.stop() }
+diff --git a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+--- a/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
++++ b/Tests/ANEFieldfareServerTests/Support/ScriptedEngine.swift
+@@ -10,6 +10,7 @@
+     struct Counts: Sendable, Equatable {
+         var started = 0
+         var cancelled = 0
++        var resets = 0
+     }
+
+     private let state = Mutex(Counts())
+@@ -42,6 +43,8 @@
+ /// detokenizer, stop strings, cancellation) over scripted logits: after the
+ /// prompt it emits `reply`, then end of turn, or `reply` forever.
+ final class ScriptedEngine: CompletionEngine {
++    func resetSession() { probe.record { $0.resets += 1 } }
++
+     let context: MetalContext
+     let scratch: RawCompletionScratch
+     let tokenizer: GFTokenizer
+diff --git a/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift b/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/ANEFieldfareUpstreamTests/Kernels/Fusions/HotVocabularyIsolationTests.swift
+@@ -0,0 +1,29 @@
++import Foundation
++import Metal
++import Testing
++@testable import ANEFieldfareHotpath
++
++@Suite struct HotVocabularyIsolationTests {
++    @Test func resetRestoresRankedIDsAndMembership() throws {
++        let device = try #require(MTLCreateSystemDefaultDevice())
++        let url = try #require(HotVocabulary.shipped(vocab: 262144))
++        let list = try HotVocabulary(url: url, vocab: 262144, device: device,
++                                     shipped: DFlashDrafter.hotVocabularyCount)
++        func ids() -> [UInt32] {
++            (0..<list.count).map { unsafe list.ids.contents().load(fromByteOffset: $0 * 4, as: UInt32.self) }
++        }
++        let base = ids()
++        let newToken = try #require((0..<UInt32(262144)).first { !list.contains($0) })
++        #expect(base.count == DFlashDrafter.hotVocabularyCount)
++        for _ in 0..<2 {
++            list.insert([newToken, newToken])
++            #expect(list.contains(newToken))
++            #expect(list.count == base.count + 1)
++            list.resetLearnedTokens()
++            #expect(!list.contains(newToken))
++            #expect(list.count == base.count)
++            #expect(ids().elementsEqual(base))
++            #expect(base.allSatisfy(list.contains))
++        }
++    }
++}

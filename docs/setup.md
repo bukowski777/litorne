@@ -55,6 +55,30 @@ Put your project rules in an `AGENTS.md` file in that folder. Litorne gives Code
 
 The launcher reads the Apple chip name for the temporary model catalog. If it cannot identify the chip, the catalog says *Apple Silicon*. The model family, quantization and use of DFlash come from the reference profile. Edit [gemma4.json](../gemma4.json) if your setup differs. Restart Codex to reload the profile.
 
+## Use Alexandrie offline
+
+Gemma runs without a library by default. If you already have [OpenZIM MCP](https://github.com/cameronrye/openzim-mcp) and local ZIM archives, `--alexandrie` makes just that library available to one client. Litorne does not install a server, download articles or change your other MCP settings.
+
+1. Prepare an absolute path to your own no-argument STDIO launcher outside the project. Its job is to start OpenZIM with access to the intended archives. Restrict its file access and networking separately. The command sandbox does not cover MCP servers.
+2. Keep the profile in `~/.config/litorne/mcp.json`. If it already contains a local `alexandrie` entry, check that entry before proceeding. Otherwise use the [example](../examples/alexandrie.json) and replace the placeholder with your launcher path. Do not copy over an existing file.
+3. Select only the tools you trust. A lookup needs `zim_search` and reading the article needs `zim_get`. Add `zim_health` for the availability check below. The example lists the eight supported read tools. Each listed tool can run without further approval.
+
+Run the following from the checkout. The first command opens the library in interactive mode. Exit before running the one-shot checks. Use `--connect` in place of `--backend ./examples/fieldfare` to reuse a running server.
+
+```sh
+./launch.py --backend ./examples/fieldfare --alexandrie
+./launch.py --backend ./examples/fieldfare --alexandrie --json \
+  'Use zim_health once. How many archives are readable?'
+./launch.py --backend ./examples/fieldfare --alexandrie --json \
+  'In the Ékopédia archive, what are two other names for paillage? Read the article and cite the archive and article path.'
+```
+
+Check the actual `item.completed` events. Look for an `mcp_tool_call` on `alexandrie`, its tool name, `status: completed` and a matching result. A search snippet alone is insufficient proof of a page read. Check the citation against the `zim_get` result. Your archives and publication dates can differ.
+
+The shortcut uses the account home and rejects an overridden `HOME`, a disabled server, an unsafe profile, a missing executable, HTTP, arguments, credential variables and tools outside the supported list. It ignores other server entries, respects `disabled_tools` and requires the library to start. The profile and both configuration directories must belong to you, without symlinks or group or world write access. Keep the executable outside the project and owned by you or root without group or world write access. Use [the generic MCP option](#connect-mcp-tools) for other configurations.
+
+Use the flag on the client only. Omit it for a session without the library. It is exclusive with `--no-mcp`, `--mcp-config` and the experimental Python repairs. Shell commands remain read-only by default. See [the security boundaries](../SECURITY.md).
+
 ## Connect MCP tools
 
 Litorne starts with external MCP servers disabled. It does not import your usual [Codex CLI](https://github.com/openai/codex) servers or credentials.
@@ -85,7 +109,7 @@ Look for a completed `mcp_tool_call` for `math` and a result containing `double=
 
 Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This name is reserved. The bridge excludes its thread management functions and tells the model which servers have callable tools. Resource lists alone omit servers that only provide tools.
 
-- Pass `--mcp-config PATH` on each client, including standalone launches. Neither the personal file nor the global Codex configuration is imported automatically. Omitting the flag or specifying `--no-mcp` leaves MCP off. The two flags are mutually exclusive and apply only to clients.
+- Pass `--mcp-config PATH` on each client, including standalone launches. Litorne never imports your global Codex configuration. Use only one of `--mcp-config PATH`, `--alexandrie` and `--no-mcp`. Omitting all three keeps MCP off. None applies to the server.
 - Use a UTF-8 JSON object with one `mcp_servers` map (64 KiB, up to 32 servers). Python 3.9 can read it without a TOML package. The launcher validates a subset of [Codex settings](https://developers.openai.com/codex/mcp/) and supplies native CLI overrides to the isolated client, including under `exec --ignore-user-config`. Other settings and duplicate keys are errors.
 - For STDIO use an absolute `command`, optional string array `args` and optional `env_vars` such as `["LITORNE_MCP_DOCS_TOKEN"]`. For Streamable HTTP use `url` with HTTPS or loopback HTTP. Omit credentials, query and fragment. For bearer authentication use `"bearer_token_env_var": "LITORNE_MCP_DOCS_TOKEN"`. Supply the value separately in the launching environment. Only explicitly named, nonempty variables with the `LITORNE_MCP_` prefix and uppercase ASCII letters, digits or underscores are forwarded. Never put secrets in arguments, URLs or the file.
 - Every enabled server needs a nonempty `enabled_tools` list. Optional `disabled_tools` takes precedence. **Listing a tool grants permission to run it without asking**, even when it can write or send data elsewhere. Use narrowly scoped server credentials and check the [security boundaries](../SECURITY.md). Set `enabled` to false to skip a server.
@@ -101,7 +125,9 @@ Codex CLI 0.179.0 can list its own `codex_tui` server even with `--no-mcp`. This
 | `./launch.py --connect` | Read-only on a running server |
 | `./launch.py --connect --workspace-write` | Write access for this client only |
 
-Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. A server never stores the permission choice. Omit the option for the next client to return to read-only access. Gemma learns its access at launch, so restart the client to change it.
+Add a quoted prompt for a single task. The option also works with `--json`. Use the full flag. The launcher rejects it with `--serve`, from the filesystem root and from your home directory. Each client chooses its own permissions. Omit the option for the next client to return to read-only access.
+
+In read-only mode, name a file directly or specify a command and a limit. For example, try `./launch.py --connect --json 'Run only cat README.md and summarize the project in one sentence.'` The launcher no longer requests a preliminary directory listing. The bridge shows a read example and encourages a direct answer. Other requests can still use several tools. These instructions guide Gemma and cannot guarantee an exact command count. Inspect the JSON events if the count matters.
 
 Choose a dedicated project directory and back up your work. Write access permits deletion and overwriting. It does not grant network access to commands. See [Security](../SECURITY.md) for the protected paths and limits.
 
@@ -114,7 +140,7 @@ Run these checks from the Litorne checkout in a normal macOS terminal with both 
 /usr/bin/python3 -I tests/codex.py --backend ./examples/fieldfare --workspace-write
 ```
 
-Omit `--workspace-write` from the second command to test a real read-only turn. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
+Omit `--workspace-write` from the second command to require one exact read and a matching answer. A model may reply without calling a tool. Check the command status and the resulting file before relying on an edit.
 
 ## Keep logs
 

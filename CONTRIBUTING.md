@@ -18,6 +18,8 @@ Use the locked Rust dependencies and the system Python used by the launchers.
 cargo build --release --locked
 cargo test --release --locked
 /usr/bin/python3 -I tests/profile.py
+/usr/bin/python3 -I tests/repair.py
+/usr/bin/python3 -I tests/returns.py
 /usr/bin/python3 -I tests/backend.py
 /usr/bin/python3 -I tests/optimizations.py
 /usr/bin/python3 -I tests/protocol.py
