@@ -1,0 +1,129 @@
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculationPolicy.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculationPolicy.swift
+index cbd1dbe..e8f80aa 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculationPolicy.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculationPolicy.swift
+@@ -23,6 +23,9 @@ import Foundation
+ /// verified. A block whose drafts look unlikely is not verified at all.
+ public struct SpeculationPolicy: Sendable {
+     public let maxBlock: Int
++    // Fixed costs keep decisions independent of wall time while acceptance and
++    // confidence still adapt. SpeculationStats continues to record real times.
++    private let useMeasuredCosts: Bool
+     /// Decayed counts of accepted drafts and of first rejections.
+     private var accepts = 8.5
+     private var rejects = 1.5
+@@ -43,9 +46,10 @@ public struct SpeculationPolicy: Sendable {
+     private var explore = SpeculationPolicy.minExplore
+     private var plainSinceSpeculation = 0
+
+-    public init(maxBlock: Int) {
++    public init(maxBlock: Int, useMeasuredCosts: Bool = true) {
+         precondition(maxBlock >= 2)
+         self.maxBlock = maxBlock
++        self.useMeasuredCosts = useMeasuredCosts
+         // Priors until the first observations: a fixed cost plus a cost per row,
+         // fitted to an M5 (16 GB).
+         draftSeconds = (0...maxBlock).map { Self.priorDraft($0) }
+@@ -116,10 +120,12 @@ public struct SpeculationPolicy: Sendable {
+     }
+
+     public mutating func recordPlain(seconds: Double) {
++        guard useMeasuredCosts else { return }
+         decodeSeconds += smoothing * (seconds - decodeSeconds)
+     }
+
+     public mutating func recordDraft(length: Int, seconds: Double) {
++        guard useMeasuredCosts else { return }
+         Self.update(&draftSeconds, at: length, seconds: seconds, prior: Self.priorDraft, smoothing: smoothing)
+     }
+
+@@ -128,7 +134,9 @@ public struct SpeculationPolicy: Sendable {
+     /// `confidences`, and the whole step's tokens and seconds.
+     public mutating func recordVerify(rows: Int, seconds: Double, accepted: Int, confidences: [Float],
+                                       stepTokens: Int, stepSeconds: Double) {
+-        Self.update(&verifySeconds, at: rows, seconds: seconds, prior: Self.priorVerify, smoothing: smoothing)
++        if useMeasuredCosts {
++            Self.update(&verifySeconds, at: rows, seconds: seconds, prior: Self.priorVerify, smoothing: smoothing)
++        }
+         accepts = decay * accepts + Double(accepted)
+         rejects = decay * rejects + (accepted < rows - 1 ? 1 : 0)
+         for i in 0..<min(accepted + 1, rows - 1) {
+@@ -141,7 +149,7 @@ public struct SpeculationPolicy: Sendable {
+     }
+
+     public mutating func recordThroughput(tokens: Int, seconds: Double) {
+-        guard seconds > 0 else { return }
++        guard useMeasuredCosts, seconds > 0 else { return }
+         throughput += 0.05 * (Double(tokens) / seconds - throughput)
+     }
+
+diff --git a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+index 7e4a52b..5c560b4 100644
+--- a/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
++++ b/Sources/ANEFieldfareHotpath/Runtime/DFlash/SpeculativeDecoder.swift
+@@ -65,7 +65,8 @@ public final class SpeculativeDecoder: LogitProducer, ChunkedPrefillRunner, Cont
+         // Litorne: caps the default block at one anchor plus six draft tokens.
+         policy = SpeculationPolicy(maxBlock: min(maxBlock ?? 7,
+                                                  drafter.config.blockSize,
+-                                                 RealForwardRunner.maxVerifyTokens))
++                                                 RealForwardRunner.maxVerifyTokens),
++                                   useMeasuredCosts: false)
+         runner.draftFeatureTap = drafter.featureTap
+     }
+
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+index c847564..c868529 100644
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/DFlashTests.swift
+@@ -126,7 +126,16 @@ extension DFlashSpeculativeTests {
+         let logits = try #require(context.device.makeBuffer(length: model.config.vocabSize * 2,
+                                                              options: .storageModeShared))
+         #expect(decoder.checkpoint(count: 1) == nil)
++        // Litorne: the real decoder must retain the initial scheduling prices,
++        // even as it collects wall times for the speculative blocks it runs.
++        let initial = decoder.policy
+         let expected = try await decode(decoder, prompt: chatPrompt, count: 16, logits: logits)
++        #expect(decoder.stats.speculativeSteps > 0)
++        #expect(decoder.stats.draftSeconds > 0)
++        #expect(decoder.stats.verifySeconds > 0)
++        #expect(decoder.policy.decodeSeconds == initial.decodeSeconds)
++        #expect(decoder.policy.draftSeconds == initial.draftSeconds)
++        #expect(decoder.policy.verifySeconds == initial.verifySeconds)
+         let n = chatPrompt.count - 1
+         // Greedy output alone cannot detect missing draft rows. Compare both sets.
+         func prefixBytes() throws -> Data {
+diff --git a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/SpeculationPolicyTests.swift b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/SpeculationPolicyTests.swift
+index f069327..929062d 100644
+--- a/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/SpeculationPolicyTests.swift
++++ b/Tests/ANEFieldfareUpstreamTests/Runtime/Generation/SpeculationPolicyTests.swift
+@@ -26,6 +26,30 @@ import Testing
+         #expect(losing.next(limit: 1_000) == 1)
+     }
+
++    @Test func litorneFixedCostsIgnoreTimingButLearnFromVerification() {
++        var fast = SpeculationPolicy(maxBlock: 7, useMeasuredCosts: false)
++        var slow = fast
++        let initial = fast
++        for _ in 0..<50 {
++            fast.recordPlain(seconds: 0.1)
++            slow.recordPlain(seconds: 0.001)
++            fast.recordDraft(length: 7, seconds: 0.001)
++            slow.recordDraft(length: 7, seconds: 0.2)
++            Self.train(&fast, rows: 7, accepted: 5, seconds: 0.001, steps: 1)
++            Self.train(&slow, rows: 7, accepted: 5, seconds: 0.2, steps: 1)
++        }
++        let confidences: [Float] = [0.8, 0.9, 0.1, 0.5]
++        #expect(fast.next(limit: 7) == slow.next(limit: 7))
++        #expect(fast.verifyLength(confidences: confidences) == slow.verifyLength(confidences: confidences))
++        #expect(fast.decodeSeconds == initial.decodeSeconds)
++        #expect(fast.draftSeconds == initial.draftSeconds)
++        #expect(fast.verifySeconds == initial.verifySeconds)
++        #expect(fast.acceptanceRate != initial.acceptanceRate)
++        #expect(fast.calibrated(0.95) != initial.calibrated(0.95))
++        #expect(fast.acceptanceRate == slow.acceptanceRate)
++        #expect(fast.calibrated(0.95) == slow.calibrated(0.95))
++    }
++
+     @Test func blockNeverExceedsTheLimit() {
+         var policy = SpeculationPolicy(maxBlock: 16)
+         Self.train(&policy, rows: 8, accepted: 7, seconds: 0.07, steps: 100)

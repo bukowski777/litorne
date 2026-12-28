@@ -1,0 +1,5 @@
+serie,ordre_reel,ordre_plan,ticket,passage,variante,secteur_demarrage,secteur_avant,secteur_apres,secteur_fin,lecture_exacte,exploitable,cas_valides,client_s,tests_s,total_s,identique_initial,sha256_reponse
+initial,23,23,V7,2,CD,1,1,1,1,1,1,0,9.878587,0.40865,10.287237,1,ecee1ab792184c3c80a69aed07ebd83c6f58324ee1568792ae1a1f99701d0514
+initial,24,24,V7,2,C,1,1,0,0,1,1,0,10.029499,0.574787,10.604286,1,ecee1ab792184c3c80a69aed07ebd83c6f58324ee1568792ae1a1f99701d0514
+controle,49,23,V7,2,CD,1,1,1,1,1,1,0,10.085126,0.390713,10.475839,1,ecee1ab792184c3c80a69aed07ebd83c6f58324ee1568792ae1a1f99701d0514
+controle,50,24,V7,2,C,1,1,1,1,1,1,0,9.641607,0.418093,10.0597,1,ecee1ab792184c3c80a69aed07ebd83c6f58324ee1568792ae1a1f99701d0514

@@ -44,16 +44,38 @@ type Body = UnsyncBoxBody<Bytes, Infallible>;
 struct Local {
     bearer: String,
     upstream: String,
-    session: header::HeaderValue,
+    session: Mutex<Session>,
     slot: Arc<Semaphore>,
+}
+
+struct Session {
+    id: header::HeaderValue,
     // Codex session and tool rules of the last request, never its conversation. Two clients
     // may send the same key, so a hash up to the first user message completes it.
-    rules: Mutex<Option<((String, u64), String)>>,
+    rules: Option<((String, u64), String)>,
 }
 
 impl Local {
-    fn translate(&self, data: &Value, budget: Option<u64>) -> tools::Check<request::Plan> {
-        let mut last = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
+    fn session(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            id: events::id("session").parse().expect("ASCII session ID"),
+            rules: None,
+        }
+    }
+
+    fn translate(
+        &mut self,
+        data: &Value,
+        budget: Option<u64>,
+        read_only: bool,
+    ) -> tools::Check<request::Plan> {
+        let last = &mut self.rules;
         let input = &data["input"];
         let start = input
             .as_array()
@@ -61,6 +83,7 @@ impl Local {
             .map_or_else(|| input.to_string(), |start| json!(start).to_string());
         let mut first = DefaultHasher::new();
         start.hash(&mut first);
+        read_only.hash(&mut first);
         let session = data["prompt_cache_key"]
             .as_str()
             .map(|key| (key.to_owned(), first.finish()));
@@ -68,7 +91,7 @@ impl Local {
             .as_ref()
             .filter(|(id, _)| session.as_ref() == Some(id))
             .map(|(_, rules)| rules.as_str());
-        let plan = request::translate(data, budget, rules)?;
+        let plan = request::translate(data, budget, rules, read_only)?;
         if let Some(id) = session
             && plan.tools.active()
         {
@@ -128,6 +151,7 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     if !valid_key || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return error(S::UNAUTHORIZED, "Missing or invalid local API key");
     }
+    let reset = req.uri().path() == backend::RESET;
     let thinking = match (req.method().as_str(), req.uri().path()) {
         ("GET", "/health") => return reply(S::OK, json!({"status":"ok"})),
         ("GET", "/v1/models") => {
@@ -138,10 +162,10 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
             );
             models
                 .headers_mut()
-                .insert("x-litorne-session", local.session.clone());
+                .insert("x-litorne-session", local.session().id.clone());
             return models;
         }
-        ("POST", "/v1/responses") => Thinking::Off,
+        ("POST", "/v1/responses" | backend::RESET) => Thinking::Off,
         ("POST", "/v1/thinking/responses") => Thinking::On,
         ("POST", "/v1/thinking/512/responses") => Thinking::Capped(512),
         ("POST", "/v1/thinking/1024/responses") => Thinking::Capped(1024),
@@ -162,6 +186,8 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     {
         return error(S::UNSUPPORTED_MEDIA_TYPE, "Expected uncompressed JSON");
     }
+    // A client preference for shell examples, never a grant of permissions.
+    let read_only = headers.get("x-litorne-read-only").is_some_and(|v| v == "1");
     let bytes = match timeout(
         Duration::from_secs(10),
         Limited::new(req.into_body(), MAX_BODY).collect(),
@@ -175,16 +201,53 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
     let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
         return error(S::BAD_REQUEST, "Invalid JSON");
     };
+    // Translation can cache tool rules. A refused request must never change
+    // those rules while another request owns or resets the model.
+    let Ok(permit) = local.slot.clone().try_acquire_owned() else {
+        return error(S::TOO_MANY_REQUESTS, "Model busy");
+    };
+    if reset {
+        if data != json!({}) {
+            return error(S::BAD_REQUEST, "Expected an empty JSON object");
+        }
+        // Finish a started reset even if the caller disconnects during it.
+        return tokio::spawn(async move {
+            let _guard = permit;
+            match timeout(
+                Duration::from_secs(5),
+                backend::reset_session(&local.upstream),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    let fresh = Session::new();
+                    let mut answer = reply(S::OK, json!({"status":"reset"}));
+                    answer
+                        .headers_mut()
+                        .insert("x-litorne-session", fresh.id.clone());
+                    *local.session() = fresh;
+                    answer
+                }
+                Ok(Err(_)) => error(
+                    S::BAD_GATEWAY,
+                    "Fieldfare did not confirm the session reset",
+                ),
+                Err(_) => error(S::GATEWAY_TIMEOUT, "Session reset timeout"),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| error(S::INTERNAL_SERVER_ERROR, "Session reset failed"));
+    }
     let begin = Instant::now();
-    let plan = match local.translate(&data, thinking.budget()) {
+    let plan = match local
+        .session()
+        .translate(&data, thinking.budget(), read_only)
+    {
         Ok(plan) => plan,
         Err(msg) => {
             Events::new(Default::default(), None).log(begin, thinking.label(), Some(msg));
             return error(S::BAD_REQUEST, msg);
         }
-    };
-    let Ok(permit) = local.slot.clone().try_acquire_owned() else {
-        return error(S::TOO_MANY_REQUESTS, "Model busy");
     };
     if !plan.stream {
         let _guard = permit;
@@ -237,6 +300,26 @@ async fn route(local: Arc<Local>, req: Request<Incoming>) -> Response<Body> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        if command != "--reset-session" || args.next().is_some() {
+            eprintln!("Usage: litorne [--reset-session]");
+            return ExitCode::FAILURE;
+        }
+        let Some(key) = read_key("LITORNE_API_KEY") else {
+            eprintln!("Set LITORNE_API_KEY to the key of your dedicated local server.");
+            return ExitCode::FAILURE;
+        };
+        match timeout(Duration::from_secs(8), backend::reset_command(&key)).await {
+            Ok(Ok(())) => {
+                println!("Session reset.");
+                return ExitCode::SUCCESS;
+            }
+            Ok(Err(message)) => eprintln!("{message}"),
+            Err(_) => eprintln!("Session reset timeout."),
+        }
+        return ExitCode::FAILURE;
+    }
     let keys = read_key("LITORNE_API_KEY").zip(read_key("ANE_FIELDFARE_API_KEY"));
     let Some((client, upstream)) = keys.filter(|(a, b)| a != b) else {
         eprintln!("Set two different random API keys of 32 to 128 printable ASCII characters.");
@@ -245,9 +328,8 @@ async fn main() -> ExitCode {
     let local = Arc::new(Local {
         bearer: format!("Bearer {client}"),
         upstream,
-        session: events::id("session").parse().expect("ASCII session ID"),
+        session: Mutex::new(Session::new()),
         slot: Arc::new(Semaphore::new(1)),
-        rules: Mutex::new(None),
     });
     let Ok(listener) = TcpListener::bind(ADDR).await else {
         eprintln!("Cannot listen on {ADDR}.");

@@ -11,6 +11,7 @@ const MISSING_DELIMITER: &str = "<tool_call{";
 // hundred equal lines, so a shorter repetition is left alone.
 const REPEAT: usize = 2400;
 pub const REPEATED: &str = "repeated";
+const REPEAT_ERROR: &str = "Gemma kept repeating itself. Ask again in other words.";
 const UNCONFIRMED: &str = "Unconfirmed tool request. This call was not sent to the client.";
 
 const COUNTERS: [&str; 6] = [
@@ -256,6 +257,24 @@ impl Events {
         example || prose.contains("```") || prose.contains("~~~") || prose.contains(OPEN)
     }
 
+    // Gemma can put an illustrative command between two paragraphs. Asking
+    // for a standalone repair would turn the example into a real tool call.
+    fn embedded_command(&self, pending: &str) -> bool {
+        if !self.started || self.tools.required || !self.tools.read_only_shell() {
+            return false;
+        }
+        let Some((body, tail)) = pending.split_once(CLOSE) else {
+            return false;
+        };
+        !tail.trim().is_empty()
+            && !tail.contains("<tool_call")
+            && !tail.contains(CLOSE)
+            && self
+                .tools
+                .parse(&pending[..body.len() + CLOSE.len()])
+                .is_ok_and(|call| call.is_shell())
+    }
+
     pub fn pending_call(&mut self) -> Check<Option<Retry>> {
         let pending = &self.text[self.sent..];
         if !self.tools.active() || pending.trim().is_empty() {
@@ -285,6 +304,11 @@ impl Events {
             }
             Ok(call) => {
                 self.call = Some(call);
+                Ok(None)
+            }
+            Err(CallError::Malformed(_)) if self.embedded_command(pending) => {
+                self.text
+                    .push_str("\n\nLitorne did not send the embedded command for execution.");
                 Ok(None)
             }
             Err(CallError::Malformed(problem)) => {
@@ -379,7 +403,7 @@ impl Events {
         } else {
             let call = self.tools.parse(&retry.text).map_err(|problem| {
                 if reason == REPEATED {
-                    "Gemma kept repeating itself. Ask again in other words."
+                    REPEAT_ERROR
                 } else {
                     problem.into()
                 }
@@ -516,6 +540,9 @@ impl Events {
             // Refuse a cut call. A complete one followed by another cut call is safe.
             "length" => self.call.is_none() || self.text.trim_end().ends_with(CLOSE),
             "stop" => false,
+            REPEATED if self.call.is_none() && self.tools.read_only_shell() => {
+                return Err(REPEAT_ERROR);
+            }
             REPEATED => {
                 if self.call.is_none() {
                     self.delta("\n\nLitorne stopped this reply: Gemma was repeating itself.")

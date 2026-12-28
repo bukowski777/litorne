@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import secrets
+import shlex
 import subprocess
 import tempfile
 import time
@@ -34,8 +35,14 @@ with tempfile.TemporaryDirectory() as work:
         raise
     entries = [json.loads(line) for line in log.splitlines()]
     items = [e["item"] for e in entries if e["type"] == "item.completed"]
-    ran = any(item["type"] == "command_execution" and item["exit_code"] == 0
-              and item["aggregated_output"].strip() == proof for item in items)
+    calls = [item for item in items if item["type"] == "command_execution"]
+    ran = any(item["exit_code"] == 0 and item["aggregated_output"].strip() == proof for item in calls)
+    if not args.workspace_write:
+        # Codex renders the argv of the configured shell around the actual command.
+        argv = shlex.split(calls[0]["command"]) if len(calls) == 1 else []
+        ran = ran and (argv == ["cat", "preuve.txt"] or (
+            len(argv) == 3 and Path(argv[0]).name == "zsh"
+            and argv[1] in ("-c", "-lc") and argv[2] == command))
     if (proc.returncode or not ran or items[-1].get("text", "").strip() != proof
             or entries[-1]["type"] != "turn.completed"):
         raise SystemExit("FAIL: missing command, incorrect result or incomplete turn")

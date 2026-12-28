@@ -38,6 +38,7 @@ pub struct Tools {
     specs: BTreeMap<String, Value>,
     enabled: BTreeSet<String>,
     pub required: bool,
+    pub read_only: bool,
     pub repeated_call: Option<Value>,
     // Files that Gemma read, but cannot write again in one reply.
     pub long: Vec<String>,
@@ -65,18 +66,22 @@ impl Call {
         }
     }
 
+    pub fn is_shell(&self) -> bool {
+        self.namespace.is_none()
+            && !self.custom
+            && matches!(
+                self.name.as_str(),
+                "exec_command" | "shell_command" | "shell"
+            )
+    }
+
     // Compare aliases without changing the validated payload sent to Codex.
     pub fn repeat_key(&self) -> Option<Value> {
         if let Some(ns) = &self.namespace {
             // Distinct from a shell key, which is always an object.
             return Some(json!([ns, self.name, self.data]));
         }
-        if self.custom
-            || !matches!(
-                self.name.as_str(),
-                "exec_command" | "shell_command" | "shell"
-            )
-        {
+        if !self.is_shell() {
             return None;
         }
         let mut args: Value = serde_json::from_str(&self.data).ok()?;
@@ -492,6 +497,10 @@ impl Tools {
         self.shells().find(|(name, _)| self.enabled.contains(*name))
     }
 
+    pub fn read_only_shell(&self) -> bool {
+        self.read_only && self.shell().is_some()
+    }
+
     // Gemma falls back to JSON after a refusal unless the retry names the raw format.
     pub fn retry_format(&self) -> &'static str {
         if self.shell().is_some() {
@@ -613,11 +622,15 @@ impl Tools {
         let shell = self.shell();
         if shell.is_some() {
             rules.push_str(SHELL_RULE);
-            rules.push_str(
-                "<tool_call>\npwd\n</tool_call>\n\
-                 To create or replace a file:\n\
-                 <tool_call>\ntee notes.txt <<'EOF'\nline 1\nline 2\nEOF\n</tool_call>\n",
-            );
+            if self.read_only {
+                rules.push_str("<tool_call>\ncat notes.txt\n</tool_call>\n");
+            } else {
+                rules.push_str(
+                    "<tool_call>\npwd\n</tool_call>\n\
+                     To create or replace a file:\n\
+                     <tool_call>\ntee notes.txt <<'EOF'\nline 1\nline 2\nEOF\n</tool_call>\n",
+                );
+            }
         }
         let others = || {
             self.enabled
@@ -718,10 +731,20 @@ impl Tools {
                 "<tool_call>{\"name\":\"mcp__alexandrie.zim_health\",\"arguments\":{}}</tool_call>\n"
             });
         }
+        if self.read_only && shell.is_some() {
+            rules.push_str(
+                "Use <tool_call> only for tools. A tool call must be the entire reply. \
+                 For a final answer, follow the user's requested format. ",
+            );
+        } else {
+            rules.push_str(
+                "Read a file before you change it, test it or answer about it. \
+                 A tool call must be the entire reply. \
+                 Start directly with <tool_call> and end with </tool_call>. No introduction, thought label or Markdown. ",
+            );
+        }
         rules.push_str(
-            "Read a file before you change it, test it or answer about it. A tool call must be the entire reply. \
-             Start directly with <tool_call> and end with </tool_call>. No introduction, thought label or Markdown. \
-             Only report actions confirmed by tool results. Never promise background work.",
+            "Only report actions confirmed by tool results. Never promise background work.",
         );
         rules
     }
@@ -767,6 +790,16 @@ impl Tools {
                 .trim();
             if command.is_empty() {
                 return Err(Malformed("Empty shell command."));
+            }
+            // Gemma may put the tool name and program on one line. Do not
+            // execute the label or silently reinterpret the rest as a command.
+            if self.read_only
+                && let Some(("exec_command" | "shell_command", _)) =
+                    command.split_once(char::is_whitespace)
+            {
+                return Err(Malformed(
+                    "Write the shell command alone, without the tool name before it.",
+                ));
             }
             return self.accept(json!({"name":name, "arguments":{key:command}}));
         }

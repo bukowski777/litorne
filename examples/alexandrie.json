@@ -1,0 +1,18 @@
+{
+  "mcp_servers": {
+    "alexandrie": {
+      "command": "/absolute/path/to/your/openzim-launcher",
+      "required": true,
+      "enabled_tools": [
+        "zim_browse",
+        "zim_get",
+        "zim_get_section",
+        "zim_health",
+        "zim_links",
+        "zim_metadata",
+        "zim_query",
+        "zim_search"
+      ]
+    }
+  }
+}

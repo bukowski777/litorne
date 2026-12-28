@@ -13,6 +13,9 @@ __pycache__/
 *.bundle/
 *.patch
 !optimizations/fieldfare/dflash.patch
+!optimizations/fieldfare/fixed-dflash-costs.patch
+!optimizations/fieldfare/diagnostic-draft-reset.patch
+!optimizations/fieldfare/session-reset.patch
 !optimizations/fieldfare/expert-selection.patch
 !optimizations/fieldfare/prefill.patch
 !optimizations/fieldfare/thinking.patch
@@ -21,3 +24,4 @@ __pycache__/
 .waylog/
 .codex/
 *.pem
+!optimizations/fieldfare/system-checkpoint.patch
